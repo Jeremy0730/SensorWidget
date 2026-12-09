@@ -1,0 +1,105 @@
+name: Android (apk)
+
+# Builds a signed release APK on every push to main (or manually) and publishes it as a GitHub Release.
+#
+# Signing (repo secrets, required so every build installs as an update over the previous one):
+#   ANDROID_KEYSTORE_BASE64   base64 of release.jks
+#   ANDROID_KEYSTORE_PASSWORD keystore password
+#   ANDROID_KEY_ALIAS         key alias
+#   ANDROID_KEY_PASSWORD      key password
+#
+# Versioning (from the commit count on main, so it restarts if history is rewritten):
+#   versionName = <major.minor from app/build.gradle.kts>.<commit count>, e.g. 1.0.3
+#   versionCode = 1000 + commit count
+#   Each push build is released with tag "v<versionName>"; the notes are the commit subject.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create releases
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history for the commit count
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not set; cannot sign the release APK."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Version
+        id: version
+        run: |
+          N=$(git rev-list --count HEAD)
+          CODE=$((1000 + N))
+          MAJMIN=$(grep -oP '(?<=appVersionName = \(findProperty\("versionName"\) as String\?\) \?: ")\d+\.\d+' app/build.gradle.kts)
+          if [ -z "$MAJMIN" ]; then echo "::error::Could not read major.minor from app/build.gradle.kts"; exit 1; fi
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "name=$MAJMIN.$N" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$CODE versionName=$MAJMIN.$N"
+
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build (release apk)
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon \
+            -PversionCode=${{ steps.version.outputs.code }} \
+            -PversionName=${{ steps.version.outputs.name }}
+
+      - name: Collect apk
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/SensorMonitor-${{ steps.version.outputs.name }}.apk"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SensorMonitor-apk
+          path: out/*.apk
+          retention-days: 30
+
+      - name: Publish release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          MSG=$(git log -1 --pretty=%s "$GITHUB_SHA")
+          gh release create "v$VERSION_NAME" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION_NAME" \
+            --notes "$MSG"
