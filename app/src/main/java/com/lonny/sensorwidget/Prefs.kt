@@ -87,6 +87,9 @@ object PerfPrefs {
     fun distance(ctx: Context) = sp(ctx).getInt("p_dist", 402)
     fun save(ctx: Context, kind: Int, start: Int, end: Int, dist: Int) =
         sp(ctx).edit().putInt("p_kind", kind).putInt("p_start", start).putInt("p_end", end).putInt("p_dist", dist).apply()
+    /** Start the clock after the first foot (0.3 m) of travel, drag-strip style. */
+    fun rollout(ctx: Context) = sp(ctx).getBoolean("p_rollout", false)
+    fun setRollout(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("p_rollout", v).apply()
 }
 
 object DrivePrefs {

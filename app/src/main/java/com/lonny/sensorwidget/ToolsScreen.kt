@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.DirectionsRun
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Icon
@@ -40,6 +41,7 @@ fun ToolsScreen(padding: PaddingValues) {
     val ctx = LocalContext.current
     val track by TrackLive.state.collectAsState()
     val drive by DriveService.state.collectAsState()
+    val way by WayService.state.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
         ToolCard(Icons.Rounded.DirectionsRun, Color(0xFF34C759), stringResource(R.string.tool_tracker), stringResource(R.string.tool_tracker_desc),
@@ -54,6 +56,15 @@ fun ToolsScreen(padding: PaddingValues) {
         Spacer(Modifier.height(12.dp))
         ToolCard(Icons.Rounded.Timer, Color(0xFF5E97F6), stringResource(R.string.tool_accel), stringResource(R.string.tool_accel_desc), null) {
             ctx.startActivity(Intent(ctx, AccelActivity::class.java))
+        }
+        Spacer(Modifier.height(12.dp))
+        ToolCard(Icons.Rounded.Explore, Color(0xFF00A3A3), stringResource(R.string.tool_way), stringResource(R.string.tool_way_desc),
+            when (way.mode) {
+                WayMode.RECORDING -> "${stringResource(R.string.way_recording)} · ${"%.0f".format(way.distance)} m"
+                WayMode.RETURNING -> stringResource(R.string.way_returning)
+                WayMode.IDLE -> null
+            }) {
+            ctx.startActivity(Intent(ctx, WayActivity::class.java))
         }
         Spacer(Modifier.height(24.dp))
     }

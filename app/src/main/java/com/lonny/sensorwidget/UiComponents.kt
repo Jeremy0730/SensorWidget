@@ -94,11 +94,12 @@ fun rememberEnvironment(key: Any): EnvState {
         val sm = ctx.getSystemService(SensorManager::class.java)
         val g = FloatArray(3); val m = FloatArray(3)
         var hasG = false; var hasM = false
+        if (stepsPermitted(ctx)) DaySteps.shown(ctx).takeUnless { it.isNaN() }?.let { env.steps = it }
         val l = object : SensorEventListener {
             override fun onSensorChanged(e: SensorEvent) {
                 when (e.sensor.type) {
                     Sensor.TYPE_LIGHT -> env.lux = e.values[0]
-                    Sensor.TYPE_STEP_COUNTER -> env.steps = e.values[0]
+                    Sensor.TYPE_STEP_COUNTER -> env.steps = DaySteps.observe(ctx, e.values[0])
                     Sensor.TYPE_ACCELEROMETER -> { Compass.lowPass(e.values, g, 0.1f); hasG = true }
                     Sensor.TYPE_MAGNETIC_FIELD -> { Compass.lowPass(e.values, m, 0.1f); hasM = true }
                 }
@@ -115,6 +116,13 @@ fun rememberEnvironment(key: Any): EnvState {
         if (stepsPermitted(ctx)) types += Sensor.TYPE_STEP_COUNTER
         types.mapNotNull { sm.getDefaultSensor(it) }.forEach { sm.registerListener(l, it, SensorManager.SENSOR_DELAY_UI) }
         onDispose { sm.unregisterListener(l) }
+    }
+    LaunchedEffect(key) {
+        if (!stepsPermitted(ctx)) return@LaunchedEffect
+        while (true) {
+            delay(30_000)
+            DaySteps.shown(ctx).takeUnless { it.isNaN() }?.let { env.steps = it }
+        }
     }
     return env
 }

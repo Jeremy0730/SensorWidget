@@ -1,11 +1,44 @@
 package com.lonny.sensorwidget
 
+import android.annotation.SuppressLint
+import android.view.MotionEvent
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -31,17 +64,52 @@ private class MapHolder {
     var styleReady = false
     var pending: List<TrackPoint>? = null
     var fitted = false
+    /** Live mode: keep the camera on the latest point until the user pans the map. */
+    var following = true
+    var onFollowChange: (Boolean) -> Unit = {}
+    var last: List<TrackPoint> = emptyList()
 }
 
 /**
  * OpenFreeMap vector map (no API key) with the track drawn as segments coloured by speed.
- * [follow] keeps the camera on the latest point (live recording); otherwise the whole track is fitted once.
+ * [follow] = live recording: the camera stays on the latest point until the user pans; a button brings it back.
+ * Otherwise the whole track is fitted once, and a button re-fits it. Pinch to zoom, drag to pan; drags never
+ * scroll the page around the map. [onFullscreen] adds a full-screen toggle ([fullscreen] = current state).
  */
 @Composable
-fun TrackMap(points: List<TrackPoint>, follow: Boolean, modifier: Modifier = Modifier) {
+fun TrackMap(
+    points: List<TrackPoint>, follow: Boolean, modifier: Modifier = Modifier,
+    fullscreen: Boolean = false, onFullscreen: (() -> Unit)? = null, controlsModifier: Modifier = Modifier,
+) {
+    Box(modifier) {
+        var following by remember { mutableStateOf(true) }
+        val holder = TrackMapView(points, follow, Modifier.matchParentSize()) { following = it }
+        Column(Modifier.align(Alignment.BottomEnd).then(controlsModifier).padding(10.dp)) {
+            val colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
+            if (onFullscreen != null) {
+                FilledTonalIconButton(onFullscreen, Modifier.size(44.dp), colors = colors) {
+                    Icon(if (fullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen, null, tint = MaterialTheme.colorScheme.onSurface)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            FilledTonalIconButton({
+                if (follow) { holder.following = true; following = true; recenter(holder) } else fit(holder, animate = true)
+            }, Modifier.size(44.dp), colors = colors) {
+                Icon(if (follow) Icons.Rounded.MyLocation else Icons.Rounded.CenterFocusStrong, null,
+                    tint = if (follow && following) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+}
+
+@SuppressLint("ClickableViewAccessibility")
+@Composable
+private fun TrackMapView(points: List<TrackPoint>, follow: Boolean, modifier: Modifier, onFollowChange: (Boolean) -> Unit): MapHolder {
     val ctx = LocalContext.current
     val dark = isSystemInDarkTheme()
     val holder = remember { MapHolder() }
+    holder.onFollowChange = onFollowChange
     @Suppress("DEPRECATION")
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
 
@@ -49,8 +117,21 @@ fun TrackMap(points: List<TrackPoint>, follow: Boolean, modifier: Modifier = Mod
         MapLibre.getInstance(ctx)
         MapView(ctx).apply {
             onCreate(null)
+            // Own every drag that starts on the map, so a scrolling page around it does not steal it.
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> v.parent?.requestDisallowInterceptTouchEvent(true)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                false
+            }
             getMapAsync { map ->
                 holder.map = map
+                map.addOnCameraMoveStartedListener { reason ->
+                    if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE && holder.following) {
+                        holder.following = false; holder.onFollowChange(false)
+                    }
+                }
                 map.uiSettings.isRotateGesturesEnabled = false
                 map.uiSettings.isTiltGesturesEnabled = false
                 map.uiSettings.isAttributionEnabled = true
@@ -100,6 +181,22 @@ fun TrackMap(points: List<TrackPoint>, follow: Boolean, modifier: Modifier = Mod
         holder.pending = points
         if (holder.styleReady) render(holder, points, follow)
     }
+    return holder
+}
+
+private fun recenter(h: MapHolder) {
+    val map = h.map ?: return
+    val p = h.last.lastOrNull() ?: return
+    map.easeCamera(CameraUpdateFactory.newLatLngZoom(LatLng(p.lat, p.lon), maxOf(map.cameraPosition.zoom, 15.0)), 500)
+}
+
+private fun fit(h: MapHolder, animate: Boolean) {
+    val map = h.map ?: return
+    val pts = h.last
+    if (pts.isEmpty()) return
+    val u = if (pts.size == 1) CameraUpdateFactory.newLatLngZoom(LatLng(pts[0].lat, pts[0].lon), 16.0)
+    else CameraUpdateFactory.newLatLngBounds(LatLngBounds.Builder().includes(pts.map { LatLng(it.lat, it.lon) }).build(), 60)
+    if (animate) map.easeCamera(u, 500) else map.moveCamera(u)
 }
 
 @android.annotation.SuppressLint("MissingPermission")
@@ -126,6 +223,7 @@ private fun render(h: MapHolder, pts: List<TrackPoint>, follow: Boolean) {
     val map = h.map ?: return
     val style = map.style ?: return
     if (pts.isEmpty()) return
+    h.last = pts
     val speeds = pts.map { it.speed }.sorted()
     val lo = speeds[(speeds.size * 0.1).toInt().coerceAtMost(speeds.size - 1)]
     val hi = speeds[(speeds.size * 0.9).toInt().coerceAtMost(speeds.size - 1)].coerceAtLeast(lo + 0.5f)
@@ -144,12 +242,45 @@ private fun render(h: MapHolder, pts: List<TrackPoint>, follow: Boolean) {
     style.getSourceAs<GeoJsonSource>("ends")?.setGeoJson(FeatureCollection.fromFeatures(ends))
 
     if (follow) {
-        map.easeCamera(CameraUpdateFactory.newLatLngZoom(LatLng(lastP.lat, lastP.lon), if (h.fitted) map.cameraPosition.zoom else 16.0), 600)
+        if (h.following) map.easeCamera(CameraUpdateFactory.newLatLngZoom(LatLng(lastP.lat, lastP.lon), if (h.fitted) map.cameraPosition.zoom else 16.0), 600)
         h.fitted = true
     } else if (!h.fitted) {
         h.fitted = true
-        if (pts.size == 1) map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(first.lat, first.lon), 16.0))
-        else map.moveCamera(CameraUpdateFactory.newLatLngBounds(
-            LatLngBounds.Builder().includes(pts.map { LatLng(it.lat, it.lon) }).build(), 60))
+        fit(h, animate = false)
+    }
+}
+
+/**
+ * The same map edge to edge, system bars hidden, with [overlay] (e.g. live figures) at the top.
+ * Back or the exit button closes it.
+ */
+@Composable
+fun FullscreenTrackMap(
+    points: List<TrackPoint>, follow: Boolean, onDismiss: () -> Unit,
+    overlay: @Composable BoxScope.() -> Unit = {},
+) {
+    Dialog(onDismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            window?.let { w ->
+                // Truly edge to edge: whole screen, through the camera cutout, no dim or inset offset.
+                w.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+                w.setDimAmount(0f)
+                if (android.os.Build.VERSION.SDK_INT >= 28) w.attributes = w.attributes.apply {
+                    layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+            }
+            val ctl = window?.let { WindowCompat.getInsetsController(it, view) }
+            ctl?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            ctl?.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose { }
+        }
+        Box(Modifier.fillMaxSize()) {
+            TrackMap(points, follow, Modifier.fillMaxSize(), fullscreen = true, onFullscreen = onDismiss,
+                controlsModifier = Modifier.navigationBarsPadding())
+            Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp)) { overlay() }
+        }
     }
 }

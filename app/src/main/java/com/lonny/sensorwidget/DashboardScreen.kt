@@ -113,7 +113,7 @@ fun DashboardScreen(padding: PaddingValues, resumeTick: Int, requestSteps: () ->
             StatTile(
                 Icons.Rounded.DirectionsWalk, stringResource(R.string.m_steps),
                 if (env.steps.isNaN()) "--" else "%.0f".format(env.steps), Modifier.fillMaxWidth(),
-                accent = MaterialTheme.colorScheme.secondary, footer = stringResource(R.string.steps_since_boot),
+                accent = MaterialTheme.colorScheme.secondary, footer = stringResource(R.string.steps_today),
             )
         } else {
             AppCard(Modifier.fillMaxWidth()) {
