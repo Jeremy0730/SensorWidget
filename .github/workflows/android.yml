@@ -30,16 +30,17 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # full history for the commit count
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: gradle/actions/setup-gradle@v4
+      # v5, not v6: v6 moved caching into a proprietary component with separate terms of use.
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Decode keystore
         env:
@@ -85,7 +86,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "out/SensorMonitor-${{ steps.version.outputs.name }}.apk"
           ls -lh out
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: SensorMonitor-apk
           path: out/*.apk
