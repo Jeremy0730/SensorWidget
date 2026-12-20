@@ -10,7 +10,7 @@ name: Android (apk)
 #
 # Versioning (from the commit count on main, so it restarts if history is rewritten):
 #   versionName = <major.minor from app/build.gradle.kts>.<commit count>, e.g. 1.0.3
-#   versionCode = 1000 + commit count
+#   versionCode = 2000 + commit count (raised from 1000 so it stays above hand-built test installs, up to 1.0.1.x / 100x)
 #   Each push build is released with tag "v<versionName>"; the notes are the commit subject.
 on:
   push:
@@ -55,7 +55,7 @@ jobs:
         id: version
         run: |
           N=$(git rev-list --count HEAD)
-          CODE=$((1000 + N))
+          CODE=$((2000 + N))
           MAJMIN=$(grep -oP '(?<=appVersionName = \(findProperty\("versionName"\) as String\?\) \?: ")\d+\.\d+' app/build.gradle.kts)
           if [ -z "$MAJMIN" ]; then echo "::error::Could not read major.minor from app/build.gradle.kts"; exit 1; fi
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
