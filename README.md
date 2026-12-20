@@ -62,14 +62,14 @@
 ```bash
 ./gradlew :app:assembleDebug          # 调试包
 ./gradlew :app:testDebugUnitTest      # 单元测试
-./gradlew :app:assembleRelease -PversionCode=1006 -PversionName=1.0.1.6
+./gradlew :app:assembleRelease -PversionCode=2003 -PversionName=1.0.3
 ```
 
 **签名**：正式包读取根目录的 `keystore.properties` 和 `release.jks`。这两个文件不在仓库里（见 `.gitignore`）。
 
 **CI**：`.github/workflows/android.yml` 在每次推送到 `main` 时构建签名 APK，并发布为 GitHub Release。
 - 需要在仓库 Secrets 里配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
-- 版本号由提交数生成：`versionCode = 1000 + 提交数`。
+- 版本号由提交数生成：`versionName = 1.0.<提交数>`，`versionCode = 2000 + 提交数`。本地打包测试时用同样的规则，否则之后 CI 的包会因为版本号更小而装不上。
 
 应用内更新从 GitHub Release 下载新版本。
 
