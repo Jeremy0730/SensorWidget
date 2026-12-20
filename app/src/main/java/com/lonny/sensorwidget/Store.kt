@@ -23,6 +23,7 @@ object Store {
 
     fun live(ctx: Context): LiveState {
         val b = battery?.takeIf { System.currentTimeMillis() - it.time < 120_000 } ?: BatteryReader.read(ctx)
-        return LiveState(b, lux, steps, azimuth)
+        val today = if (stepsPermitted(ctx)) DaySteps.shown(ctx) else Float.NaN
+        return LiveState(b, lux, if (today.isNaN()) steps else today, azimuth)
     }
 }

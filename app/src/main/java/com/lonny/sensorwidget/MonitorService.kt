@@ -128,6 +128,7 @@ class MonitorService : Service(), SensorEventListener {
         val b = BatteryReader.read(this)
         Store.battery = b
         Store.addHistory(b.time, b.tempC)
+        if (stepsPermitted(this)) DaySteps.shown(this).takeUnless { it.isNaN() }?.let { Store.steps = it }
         WidgetProvider.updateAll(this)
         val l = lctx(); val f = Fmt(l)
         getSystemService(NotificationManager::class.java)
@@ -149,7 +150,7 @@ class MonitorService : Service(), SensorEventListener {
     override fun onSensorChanged(e: SensorEvent) {
         when (e.sensor.type) {
             Sensor.TYPE_LIGHT -> Store.lux = e.values[0]
-            Sensor.TYPE_STEP_COUNTER -> Store.steps = e.values[0]
+            Sensor.TYPE_STEP_COUNTER -> Store.steps = DaySteps.observe(this, e.values[0])
             Sensor.TYPE_ACCELEROMETER -> { Compass.lowPass(e.values, gravity); hasGravity = true; updateAzimuth() }
             Sensor.TYPE_MAGNETIC_FIELD -> { Compass.lowPass(e.values, geomag); hasGeomag = true; updateAzimuth() }
         }

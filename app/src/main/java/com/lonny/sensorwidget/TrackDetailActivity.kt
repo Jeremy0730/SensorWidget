@@ -54,6 +54,8 @@ class TrackDetailActivity : LocalizedActivity() {
         setContent {
             AppTheme {
                 var confirmDelete by remember { mutableStateOf(false) }
+                var fullscreen by remember { mutableStateOf(false) }
+                if (fullscreen) FullscreenTrackMap(pts, follow = false, onDismiss = { fullscreen = false })
                 Scaffold(topBar = {
                     TopAppBar(
                         title = { Text(stringResource(s.type.labelRes)) },
@@ -75,7 +77,8 @@ class TrackDetailActivity : LocalizedActivity() {
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 12.dp))
                         if (pts.isNotEmpty()) {
-                            TrackMap(pts, follow = false, modifier = Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(24.dp)))
+                            TrackMap(pts, follow = false, modifier = Modifier.fillMaxWidth().height(360.dp).clip(RoundedCornerShape(24.dp)),
+                                onFullscreen = { fullscreen = true })
                             Spacer(Modifier.height(12.dp))
                         }
                         AppCard(Modifier.fillMaxWidth(), container = MaterialTheme.colorScheme.surfaceContainer) {

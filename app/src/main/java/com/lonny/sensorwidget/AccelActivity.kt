@@ -44,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -102,9 +103,12 @@ data class AccelUi(
 )
 
 /**
- * Acceleration timer. Standing starts take the launch instant from the linear-acceleration sensor (high rate);
- * rolling starts take it from the interpolated crossing of the start speed. Speed and distance checkpoints are
- * interpolated between GNSS fixes using their own timestamps, assuming constant acceleration within each interval.
+ * Acceleration timer.
+ * Live: a launch is detected from the accelerometer (gravity tracked by a slow low-pass while still), GNSS speed decides
+ * when the target is reached. Final result for standing starts: [AccelFusion] (IMU speed curve, GNSS lag removed).
+ * Fallback, and rolling starts (start and finish both from GNSS, so its lag cancels): checkpoints interpolated
+ * between GNSS fixes, assuming constant acceleration within each interval.
+ * Every launched run's raw data are written to files/accellog for offline analysis ([AccelLog]).
  */
 class AccelEngine(private val ctx: Context) : SensorEventListener {
     val ui = MutableStateFlow(AccelUi())
@@ -123,12 +127,20 @@ class AccelEngine(private val ctx: Context) : SensorEventListener {
     private var dist = 0.0
     private val splits = ArrayList<PerfSplit>()
     private var lastGood: Location? = null
+    // Raw data for the fused result and the log: ~8 s of history before a launch, everything during the run.
+    private val accS = Samples(); private val gyroS = Samples()
+    private val fixes = ArrayList<GpsFix>()
+    private val grav = FloatArray(3); private var gravInit = false; private var lastAccT = 0L
+    private var launchT = 0L; private var lastTrim = 0L
+    var rollout = PerfPrefs.rollout(ctx); private set
+    fun setRollout(v: Boolean) { rollout = v; PerfPrefs.setRollout(ctx, v) }
 
     fun start(): Boolean {
         if (!Locator.hasPermission(ctx)) { ui.value = AccelUi(AccelPhase.NO_PERMISSION); return false }
         locator.start()
-        (sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER))
-            ?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        // 200 Hz: the most allowed without the HIGH_SAMPLING_RATE_SENSORS permission.
+        sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, 5000) }
+        sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(this, it, 5000) }
         return true
     }
 
@@ -139,14 +151,31 @@ class AccelEngine(private val ctx: Context) : SensorEventListener {
     }
 
     fun reset() {
-        stillSince = 0; aboveSince = 0; peak = 0f; prev = null; lastFix = null; dist = 0.0; splits.clear()
+        stillSince = 0; aboveSince = 0; peak = 0f; prev = null; lastFix = null; dist = 0.0; splits.clear(); launchT = 0L
         ui.value = ui.value.copy(phase = AccelPhase.WAITING_GPS, t0 = 0L, meters = 0.0, result = null)
     }
 
     override fun onSensorChanged(e: SensorEvent) {
-        val raw = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).let {
-            if (e.sensor.type == Sensor.TYPE_ACCELEROMETER) kotlin.math.abs(it - SensorManager.GRAVITY_EARTH) else it
+        val u0 = ui.value
+        if (e.sensor.type == Sensor.TYPE_GYROSCOPE) { gyroS.add(e.timestamp, e.values[0], e.values[1], e.values[2]); return }
+        if (e.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+        accS.add(e.timestamp, e.values[0], e.values[1], e.values[2])
+        if (u0.phase != AccelPhase.RUNNING && e.timestamp - lastTrim > 1_000_000_000L) {
+            lastTrim = e.timestamp
+            accS.dropBefore(e.timestamp - 8_000_000_000L); gyroS.dropBefore(e.timestamp - 8_000_000_000L)
         }
+        // Gravity = low-pass of the raw vector while not timing; the rest is the car's acceleration.
+        // (|raw| − g would barely move for a horizontal push: sqrt(g² + a²) − g ≈ a²/2g.)
+        val dtA = if (lastAccT == 0L) 0f else ((e.timestamp - lastAccT) / 1e9f).coerceIn(0f, 0.1f)
+        lastAccT = e.timestamp
+        if (!gravInit) { e.values.copyInto(grav, 0, 0, 3); gravInit = true }
+        else if (u0.phase != AccelPhase.RUNNING) {
+            // Fast while settling (a stop just ended), slow once armed so a gentle launch is not absorbed.
+            val tau = if (u0.phase == AccelPhase.READY) 2f else 0.5f
+            for (i in 0..2) grav[i] += (e.values[i] - grav[i]) * (dtA / tau).coerceAtMost(1f)
+        }
+        val lx = e.values[0] - grav[0]; val ly = e.values[1] - grav[1]; val lz = e.values[2] - grav[2]
+        val raw = sqrt(lx * lx + ly * ly + lz * lz)
         accelSmooth += 0.15f * (raw - accelSmooth) // damp engine/road vibration
         accelBuf.addLast(e.timestamp to accelSmooth)
         while (accelBuf.isNotEmpty() && e.timestamp - accelBuf.first().first > 1_500_000_000L) accelBuf.removeFirst()
@@ -173,7 +202,7 @@ class AccelEngine(private val ctx: Context) : SensorEventListener {
     }
 
     private fun launch(t0: Long, v0: Float) {
-        prev = t0 to v0; dist = 0.0; peak = 0f; splits.clear()
+        prev = t0 to v0; dist = 0.0; peak = 0f; splits.clear(); launchT = t0
         ui.value = ui.value.copy(phase = AccelPhase.RUNNING, t0 = t0, meters = 0.0)
     }
 
@@ -187,6 +216,9 @@ class AccelEngine(private val ctx: Context) : SensorEventListener {
         val v = if (loc.hasSpeed()) loc.speed else 0f
         val kmh = v * 3.6f
         val u = ui.value
+        fixes += GpsFix(loc.elapsedRealtimeNanos, v, loc.accuracy,
+            if (android.os.Build.VERSION.SDK_INT >= 26 && loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond else 0f)
+        if (u.phase != AccelPhase.RUNNING) fixes.removeAll { loc.elapsedRealtimeNanos - it.t > 10_000_000_000L }
         ui.value = u.copy(speedKmh = kmh, accuracy = loc.accuracy, gpsHz = hz)
 
         when (u.phase) {
@@ -293,9 +325,16 @@ class AccelEngine(private val ctx: Context) : SensorEventListener {
     private fun finish(ok: Boolean) {
         val targetName = if (cfg.kind == 0) "${cfg.end}" else "${cfg.dist}m"
         val end = splits.firstOrNull { it.name == targetName }
-        val run = PerfRun(0, System.currentTimeMillis(), cfg.kind, if (cfg.kind == 0) cfg.start else 0,
+        val gpsRun = PerfRun(0, System.currentTimeMillis(), cfg.kind, if (cfg.kind == 0) cfg.start else 0,
             if (cfg.kind == 0) cfg.end else cfg.dist, end?.seconds ?: 0.0, end?.meters ?: dist, end?.kmh ?: (ui.value.speedKmh.toDouble()),
             peak.toDouble(), ui.value.gpsHz, splits.sortedBy { it.seconds }.filter { it.name != targetName })
+        var reason = ""
+        val fused = if (ok) AccelFusion.solve(accS, gyroS, fixes, launchT, cfg, rollout) { reason = it } else null
+        val run = fused?.let { f ->
+            gpsRun.copy(seconds = f.seconds, meters = f.meters, endKmh = f.endKmh, peakG = f.peakG, splits = f.splits,
+                flags = PerfRun.FUSED or (if (rollout) PerfRun.ROLLOUT else 0), gpsLag = f.lag)
+        } ?: gpsRun
+        if (launchT != 0L) AccelLog.write(ctx, cfg, rollout, launchT, accS, gyroS, fixes, gpsRun.takeIf { ok }, fused, reason)
         if (ok) {
             Db.get(ctx).addPerf(run)
             val secs = "%.2f".format(run.seconds)
@@ -340,6 +379,11 @@ class AccelActivity : LocalizedActivity() {
         permTick.intValue++
     }
 }
+
+@Composable
+private fun methodLine(r: PerfRun): String =
+    (if (r.fused) stringResource(R.string.accel_method_fused, r.gpsLag) else stringResource(R.string.accel_method_gps)) +
+        " · GPS %.1f Hz".format(r.gpsHz) + (if (r.rollout) " · " + stringResource(R.string.accel_rollout_tag) else "")
 
 private fun splitName(s: PerfSplit) = if (s.name.endsWith("m")) s.name.dropLast(1) + " m" else s.name + " km/h"
 
@@ -393,6 +437,18 @@ private fun AccelScreen(permTick: Int) {
                 PerfConfig.DISTS.forEach { v ->
                     FilterChip(cfg.dist == v, enabled = !locked, onClick = { apply(cfg.copy(dist = v)) }, label = { Text("$v m") })
                 }
+            }
+        }
+        if (!cfg.rolling) {
+            var ro by remember { mutableStateOf(engine.rollout) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.accel_rollout), style = MaterialTheme.typography.labelLarge)
+                    Text(stringResource(R.string.accel_rollout_desc), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(ro, { ro = it; engine.setRollout(it) }, enabled = !locked)
             }
         }
     }
@@ -457,7 +513,7 @@ private fun AccelScreen(permTick: Int) {
                     }
                 }
             }
-            Text("GPS %.1f Hz".format(r.gpsHz), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(methodLine(r), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(12.dp))
     }
@@ -486,7 +542,9 @@ private fun AccelScreen(permTick: Int) {
                     Text(r.label + "  " + "%.2f s".format(r.seconds) + if (r.id in bestIds) "  🏆" else "",
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     val extra = if (r.kind == 1) stringResource(R.string.accel_trap) + " %.0f km/h".format(r.endKmh) else "%.0f m".format(r.meters)
-                    Text(df.format(Date(r.time)) + " · " + extra + " · " + "%.2f g".format(r.peakG), style = MaterialTheme.typography.bodySmall,
+                    Text(df.format(Date(r.time)) + " · " + extra + " · " + "%.2f g".format(r.peakG) +
+                        (if (r.rollout) " · " + stringResource(R.string.accel_rollout_tag) else "") +
+                        " · " + (if (r.fused) "IMU+GPS" else "GPS"), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = { Db.get(ctx).deletePerf(r.id); history = Db.get(ctx).perfRuns() }) {

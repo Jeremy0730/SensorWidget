@@ -25,6 +25,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.DirectionsBike
@@ -100,9 +105,11 @@ class TrackerActivity : LocalizedActivity() {
                             startActivity(Intent(this@TrackerActivity, TrackDetailActivity::class.java).putExtra("id", id))
                         }
                     }
-                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
-                        val s = live
-                        if (s != null) LiveView(s) else IdleView(permTick.intValue) { requestPerms() }
+                    val s = live
+                    // Live: no page scroll, the map takes every pixel the figures and buttons leave.
+                    if (s != null) Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) { LiveView(s) }
+                    else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
+                        IdleView(permTick.intValue) { requestPerms() }
                         Spacer(Modifier.height(32.dp))
                     }
                 }
@@ -211,50 +218,54 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun LiveView(s: TrackLiveState) {
+private fun ColumnScope.LiveView(s: TrackLiveState) {
     val ctx = LocalContext.current
     var confirmStop by remember { mutableStateOf(false) }
+    var fullscreen by remember { mutableStateOf(false) }
     val avg = if (s.movingMs > 0) s.distanceM / (s.movingMs / 1000.0) else 0.0
     val pausedAny = s.paused || s.autoPaused
+    val status = when {
+        !s.hasFix -> stringResource(R.string.waiting_gps)
+        s.paused -> stringResource(R.string.paused)
+        s.autoPaused -> stringResource(R.string.auto_paused)
+        else -> stringResource(R.string.recording)
+    }
+    val statusColor = if (pausedAny || !s.hasFix) Color(0xFFFF9500) else Color(0xFF34C759)
 
-    Spacer(Modifier.height(8.dp))
+    Spacer(Modifier.height(4.dp))
     AppCard(Modifier.fillMaxWidth(), container = MaterialTheme.colorScheme.surfaceContainer) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(s.type.icon(), null, tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(8.dp))
             Text(stringResource(s.type.labelRes), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            val status = when {
-                !s.hasFix -> stringResource(R.string.waiting_gps)
-                s.paused -> stringResource(R.string.paused)
-                s.autoPaused -> stringResource(R.string.auto_paused)
-                else -> stringResource(R.string.recording)
+            if (s.hasFix) {
+                Text("GPS ±%.0f m".format(s.accuracy), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(10.dp))
             }
-            Text(status, style = MaterialTheme.typography.labelLarge,
-                color = if (pausedAny || !s.hasFix) Color(0xFFFF9500) else Color(0xFF34C759))
+            Text(status, style = MaterialTheme.typography.labelLarge, color = statusColor)
         }
-        Spacer(Modifier.height(8.dp))
-        Text(SportFormat.duration(s.movingMs), style = MaterialTheme.typography.displayLarge, fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.CenterHorizontally))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.Bottom) {
+            BigStat(SportFormat.duration(s.movingMs), stringResource(R.string.moving_time))
             BigStat(SportFormat.km(s.distanceM), stringResource(R.string.unit_km))
             BigStat(SportFormat.speedOrPace(s.type, s.speedMs.toDouble()),
                 stringResource(if (s.type.showPace) R.string.cur_pace else R.string.cur_speed))
         }
     }
-    Spacer(Modifier.height(12.dp))
-    TrackMap(s.points, follow = true, modifier = Modifier.fillMaxWidth().height(240.dp).clip(RoundedCornerShape(24.dp)))
-    Spacer(Modifier.height(12.dp))
-    TwoUp({ m -> MiniStat(stringResource(if (s.type.showPace) R.string.avg_pace else R.string.avg_speed),
-        SportFormat.speedOrPace(s.type, avg), m) },
-        { m -> MiniStat(stringResource(R.string.max_speed), SportFormat.kmh(s.maxSpeedMs.toDouble()) + " km/h", m) })
-    Spacer(Modifier.height(12.dp))
-    TwoUp({ m -> MiniStat(stringResource(R.string.cadence), if (s.cadence > 0) "%.0f".format(s.cadence) else "--", m) },
-        { m -> MiniStat(stringResource(R.string.ascent), "%.0f m".format(s.ascentM), m) })
-    Spacer(Modifier.height(12.dp))
-    TwoUp({ m -> MiniStat(stringResource(R.string.calories), "%.0f kcal".format(s.kcal), m) },
-        { m -> MiniStat(stringResource(R.string.gps_accuracy), "±%.0f m".format(s.accuracy), m) })
-
-    Spacer(Modifier.height(20.dp))
+    Spacer(Modifier.height(10.dp))
+    TrackMap(s.points, follow = true,
+        modifier = Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(24.dp)),
+        onFullscreen = { fullscreen = true })
+    Spacer(Modifier.height(10.dp))
+    Row(Modifier.fillMaxWidth()) {
+        SmallStat(stringResource(if (s.type.showPace) R.string.avg_pace else R.string.avg_speed), SportFormat.speedOrPace(s.type, avg))
+        SmallStat(stringResource(R.string.max_speed), SportFormat.kmh(s.maxSpeedMs.toDouble()))
+        SmallStat(stringResource(R.string.cadence), if (s.cadence > 0) "%.0f".format(s.cadence) else "--")
+        SmallStat(stringResource(R.string.ascent), "%.0f m".format(s.ascentM))
+        SmallStat(stringResource(R.string.calories), "%.0f".format(s.kcal))
+    }
+    Spacer(Modifier.height(10.dp))
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         FilledTonalButton(
             onClick = { if (s.paused) TrackService.resume(ctx) else TrackService.pause(ctx) },
@@ -273,6 +284,23 @@ private fun LiveView(s: TrackLiveState) {
             Text(stringResource(R.string.finish))
         }
     }
+    Spacer(Modifier.height(12.dp))
+    if (fullscreen) FullscreenTrackMap(s.points, follow = true, onDismiss = { fullscreen = false }) {
+        // Key figures stay readable over the map.
+        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+            modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(10.dp).clip(RoundedCornerShape(5.dp)).background(statusColor))
+                Spacer(Modifier.width(8.dp))
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    OverlayStat(SportFormat.duration(s.movingMs), stringResource(R.string.moving_time))
+                    OverlayStat(SportFormat.km(s.distanceM), stringResource(R.string.unit_km))
+                    OverlayStat(SportFormat.speedOrPace(s.type, s.speedMs.toDouble()),
+                        stringResource(if (s.type.showPace) R.string.cur_pace else R.string.cur_speed))
+                }
+            }
+        }
+    }
     if (confirmStop) {
         AlertDialog(
             onDismissRequest = { confirmStop = false },
@@ -280,6 +308,22 @@ private fun LiveView(s: TrackLiveState) {
             confirmButton = { TextButton(onClick = { confirmStop = false; TrackService.stop(ctx) }) { Text(stringResource(R.string.finish)) } },
             dismissButton = { TextButton(onClick = { confirmStop = false }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+}
+
+@Composable
+private fun RowScope.SmallStat(label: String, value: String) {
+    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+    }
+}
+
+@Composable
+private fun OverlayStat(value: String, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

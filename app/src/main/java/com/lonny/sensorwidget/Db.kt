@@ -38,11 +38,19 @@ data class PerfRun(
     val id: Long, val time: Long, val kind: Int, val startKmh: Int, val target: Int,
     val seconds: Double, val meters: Double, val endKmh: Double, val peakG: Double, val gpsHz: Double,
     val splits: List<PerfSplit>,
+    /** [ROLLOUT], [FUSED] bits. */
+    val flags: Int = 0,
+    /** GNSS speed latency removed by the fusion (s). */
+    val gpsLag: Double = 0.0,
 ) {
-    val key get() = "$kind:$startKmh:$target"
+    val rollout get() = flags and ROLLOUT != 0
+    val fused get() = flags and FUSED != 0
+    val key get() = "$kind:$startKmh:$target:$rollout"
     val label get() = if (kind == 0) "$startKmh–$target km/h" else "$target m"
 
     companion object {
+        const val ROLLOUT = 1
+        const val FUSED = 2
         fun encode(l: List<PerfSplit>) = l.joinToString(";") { "${it.name},${it.seconds},${it.kmh},${it.meters}" }
         fun decode(s: String?) = s.orEmpty().split(';').mapNotNull { e ->
             e.split(',').takeIf { it.size == 4 }?.let { PerfSplit(it[0], it[1].toDouble(), it[2].toDouble(), it[3].toDouble()) }
@@ -50,7 +58,7 @@ data class PerfRun(
     }
 }
 
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "data.db", null, 2) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "data.db", null, 3) {
     companion object {
         @Volatile private var inst: Db? = null
         fun get(ctx: Context) = inst ?: synchronized(this) { inst ?: Db(ctx.applicationContext).also { inst = it } }
@@ -66,7 +74,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "data.db", nu
 
     private fun createPerf(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE perf(id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER, kind INTEGER, start_kmh INTEGER,
-            target INTEGER, seconds REAL, meters REAL, end_kmh REAL, peak_g REAL, gps_hz REAL, splits TEXT)""")
+            target INTEGER, seconds REAL, meters REAL, end_kmh REAL, peak_g REAL, gps_hz REAL, splits TEXT,
+            flags INTEGER DEFAULT 0, gps_lag REAL DEFAULT 0)""")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -78,6 +87,10 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "data.db", nu
                   IFNULL('50,' || t50 || ',50.0,0.0', '') || IFNULL(';60,' || t60 || ',60.0,0.0', '')
                 FROM accel WHERE t100 IS NOT NULL""")
             db.execSQL("DROP TABLE IF EXISTS accel")
+        }
+        if (oldVersion == 2) { // (a v1 database got the new perf table above)
+            db.execSQL("ALTER TABLE perf ADD COLUMN flags INTEGER DEFAULT 0")
+            db.execSQL("ALTER TABLE perf ADD COLUMN gps_lag REAL DEFAULT 0")
         }
     }
 
@@ -131,13 +144,14 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "data.db", nu
         put("time", r.time); put("kind", r.kind); put("start_kmh", r.startKmh); put("target", r.target)
         put("seconds", r.seconds); put("meters", r.meters); put("end_kmh", r.endKmh)
         put("peak_g", r.peakG); put("gps_hz", r.gpsHz); put("splits", PerfRun.encode(r.splits))
+        put("flags", r.flags); put("gps_lag", r.gpsLag)
     })
 
     fun perfRuns(): List<PerfRun> = readableDatabase.rawQuery(
-        "SELECT id,time,kind,start_kmh,target,seconds,meters,end_kmh,peak_g,gps_hz,splits FROM perf ORDER BY time DESC LIMIT 100", null).use { c ->
+        "SELECT id,time,kind,start_kmh,target,seconds,meters,end_kmh,peak_g,gps_hz,splits,flags,gps_lag FROM perf ORDER BY time DESC LIMIT 100", null).use { c ->
         buildList {
             while (c.moveToNext()) add(PerfRun(c.getLong(0), c.getLong(1), c.getInt(2), c.getInt(3), c.getInt(4), c.getDouble(5),
-                c.getDouble(6), c.getDouble(7), c.getDouble(8), c.getDouble(9), PerfRun.decode(c.getString(10))))
+                c.getDouble(6), c.getDouble(7), c.getDouble(8), c.getDouble(9), PerfRun.decode(c.getString(10)), c.getInt(11), c.getDouble(12)))
         }
     }
 

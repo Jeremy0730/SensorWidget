@@ -54,10 +54,13 @@
         <activity android:name=".TrackerActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".TrackDetailActivity" android:exported="false" />
         <activity android:name=".DriveActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity android:name=".WayActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity android:name=".WayDebugActivity" android:exported="false" />
         <activity android:name=".AccelActivity" android:exported="false" android:screenOrientation="portrait" />
 
         <service android:name=".TrackService" android:exported="false" android:foregroundServiceType="location" />
         <service android:name=".DriveService" android:exported="false" android:foregroundServiceType="location" />
+        <service android:name=".WayService" android:exported="false" android:foregroundServiceType="location" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
