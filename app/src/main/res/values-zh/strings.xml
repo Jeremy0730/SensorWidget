@@ -453,4 +453,18 @@
     <string name="way_debug_regrip">正在换握</string>
     <string name="way_debug_absolute">已知正北</string>
     <string name="way_debug_tilt">机身坐标中的“上”</string>
+    <string name="park_title">停车自动记位</string>
+    <string name="park_desc">开车后停车步行离开时，自动开始记录，可用“原路找回”走回车旁。再次开车时自动结束并存入历史</string>
+    <string name="park_car_only">仅在连接 Android Auto 时</string>
+    <string name="park_car_only_desc">关闭时按 GPS 车速判断，坐公交、打车下车后也会触发</string>
+    <string name="park_started">已自动记录停车位置</string>
+    <string name="park_started_text">正在记录步行路线，点开可以拍照、记车位号</string>
+    <string name="park_blocked">看起来你刚停好车</string>
+    <string name="park_blocked_text">系统不允许在后台开始，点这里开始记录</string>
+    <string name="park_discard">不是停车，丢弃</string>
+    <string name="park_auto_note">停车后自动开始的记录。起点在离车约 5–10 米处。</string>
+    <string name="park_need_basic">需要定位和步数权限</string>
+    <string name="park_need_background">需要把定位权限改为“始终允许”，锁屏时才能发现停车</string>
+    <string name="park_need_battery">需要忽略电池优化，否则系统可能不让后台自动开始记录</string>
+    <string name="park_fix">去设置</string>
 </resources>

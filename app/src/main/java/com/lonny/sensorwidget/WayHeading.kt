@@ -322,6 +322,8 @@ class AttitudeHistory(private val capacity: Int = 256) {
     private val ms = Array(capacity) { DoubleArray(9) }
     private var n = 0; private var start = 0
 
+    fun clear() { n = 0; start = 0 }
+
     fun add(t: Long, m: FloatArray) {
         val i = (start + n) % capacity
         ts[i] = t; for (k in 0..8) ms[i][k] = m[k].toDouble()
@@ -443,5 +445,133 @@ class GripRelock(
     companion object {
         /** [StepDirection.Estimate.quality] needed for a step to count. */
         const val MIN_QUALITY = 0.4
+    }
+}
+
+/**
+ * Learns the constant error (bias) of the gyroscope, which turns into heading drift (pure, unit-tested). Recorded on a
+ * Galaxy S23 held flat: 3.45° a minute for 45 minutes, in the system's own rotation vector as well; the same constant
+ * about the phone's z axis explained the whole curve, against GNSS course and against the compass independently.
+ *
+ * What is observed is how the direction of north in the gyro's own frame changes over minutes ([north]); a constant
+ * compass error says nothing about the bias. The bias acts through whichever device axis points up, so [tick] adds up
+ * how long each one did. Compass errors last for many seconds (the same steel), hence few, loose observations and an
+ * error that may wander by itself. A wrong bias is worse than none, so each axis is only [applied] once it clearly
+ * differs from zero. Once learned it also holds where there is neither compass nor GPS.
+ */
+class GyroBias {
+    /** Best estimate, device frame x y z (deg/s). */
+    val value = DoubleArray(3)
+    /** What to subtract from the gyro now (deg/s); 0 for an axis whose bias is not certain. */
+    val applied = DoubleArray(3)
+    // State: direction of north (deg), bias (deg/s, x y z); p is its covariance.
+    private var e = Double.NaN
+    private val p = Array(4) { DoubleArray(4) }
+    private val up = DoubleArray(3)
+    private var grown = 0.0 // what the unapplied part of the bias should have added to e since the last observation
+    private var since = 0.0
+    private var sumS = 0.0; private var sumC = 0.0; private var n = 0; private var firstNs = 0L
+    private var rejects = 0
+
+    init { for (i in 1..3) p[i][i] = PRIOR * PRIOR }
+
+    /** 1σ of an axis (0..2), deg/min. */
+    fun sigma(axis: Int) = sqrt(p[axis + 1][axis + 1]) * 60
+
+    /** [dt] seconds passed with the world up at (ux, uy, uz) in the device frame. */
+    fun tick(dt: Double, ux: Double, uy: Double, uz: Double) {
+        if (dt <= 0 || dt > 1) return
+        up[0] += ux * dt; up[1] += uy * dt; up[2] += uz * dt; since += dt
+        grown -= (applied[0] * ux + applied[1] * uy + applied[2] * uz) * dt
+    }
+
+    /** A clean compass reading: north in the gyro's frame (deg, clockwise +). True when a new estimate was made of them. */
+    fun north(tNs: Long, deg: Double): Boolean {
+        if (n == 0) firstNs = tNs
+        sumS += sin(Math.toRadians(deg)); sumC += cos(Math.toRadians(deg)); n++
+        if (tNs - firstNs < SPACING_NS) return false
+        val mean = Math.toDegrees(atan2(sumS, sumC))
+        sumS = 0.0; sumC = 0.0; n = 0
+        if (e.isNaN()) { restart(mean); return false }
+        // Predict: e grows by (bias - applied) · up; F = I except F[0][i] = up[i-1].
+        e += grown + value[0] * up[0] + value[1] * up[1] + value[2] * up[2]
+        val f = doubleArrayOf(1.0, up[0], up[1], up[2])
+        val row = DoubleArray(4) { j -> (0..3).sumOf { f[it] * p[it][j] } }
+        p[0][0] = (0..3).sumOf { row[it] * f[it] } + WANDER * WANDER * since / 60
+        for (j in 1..3) { p[0][j] = row[j]; p[j][0] = row[j]; p[j][j] = (p[j][j] + CHANGE * CHANGE * since / 600).coerceAtMost(PRIOR * PRIOR) }
+        up.fill(0.0); since = 0.0; grown = 0.0
+        val nu = WayMath.angleDiff(e, mean)
+        if (nu * nu > 9 * (p[0][0] + SIGMA * SIGMA)) {
+            // A few in a row: something else changed (a magnet nearby, a gap in the gyro). Start again from there.
+            if (++rejects >= 3) restart(mean)
+            return false
+        }
+        rejects = 0
+        update(0, nu, SIGMA * SIGMA)
+        return true
+    }
+
+    /** The phone lay still for [seconds] and the raw gyro read this much on average (deg/s): the bias itself. */
+    fun still(x: Double, y: Double, z: Double, seconds: Double): Boolean {
+        if (seconds < 3) return false
+        val m = doubleArrayOf(x, y, z)
+        for (a in 0..2) update(a + 1, m[a] - value[a], STILL * STILL)
+        return true
+    }
+
+    /** Kalman update with a direct measurement of state [i], off by [nu], variance [r]. */
+    private fun update(i: Int, nu: Double, r: Double) {
+        val s = p[i][i] + r
+        val k = DoubleArray(4) { p[it][i] / s }; val pi = p[i].copyOf()
+        for (a in 0..3) for (b in 0..3) p[a][b] -= k[a] * pi[b]
+        if (!e.isNaN()) e += k[0] * nu
+        for (a in 0..2) value[a] = (value[a] + k[a + 1] * nu).coerceIn(-LIMIT, LIMIT)
+        apply()
+    }
+
+    private fun apply() {
+        for (a in 0..2) {
+            val z = abs(value[a]) * 60 / sigma(a)
+            // Hysteresis: on at 2σ, off again below 1σ.
+            applied[a] = if (z > (if (applied[a] != 0.0) 1.0 else 2.0)) value[a] else 0.0
+        }
+    }
+
+    private fun restart(deg: Double) {
+        e = deg; rejects = 0; up.fill(0.0); since = 0.0; grown = 0.0
+        for (i in 1..3) { p[0][i] = 0.0; p[i][0] = 0.0 }
+        p[0][0] = SIGMA * SIGMA
+    }
+
+    /** The gyro's frame is a new one (the sensors were off): north before and after cannot be compared. */
+    fun reframe() { e = Double.NaN; n = 0; sumS = 0.0; sumC = 0.0 }
+
+    fun save() = doubleArrayOf(value[0], value[1], value[2], p[1][1], p[2][2], p[3][3])
+
+    /** What an earlier session learned; it may have changed a little since (temperature, the system's own calibration). */
+    fun load(a: DoubleArray) {
+        if (a.size != 6 || a.any { it.isNaN() }) return
+        e = Double.NaN
+        for (i in 0..2) {
+            value[i] = a[i].coerceIn(-LIMIT, LIMIT)
+            for (j in 0..3) { p[i + 1][j] = 0.0; p[j][i + 1] = 0.0 }
+            p[i + 1][i + 1] = (a[3 + i].coerceAtLeast(0.0) + SESSION * SESSION).coerceAtMost(PRIOR * PRIOR)
+        }
+        apply()
+    }
+
+    private companion object {
+        /** 1σ before anything is known: 2.5°/min. */
+        const val PRIOR = 2.5 / 60
+        const val LIMIT = 10.0 / 60
+        /** The bias changes slowly: 1σ of 0.5°/min in 10 minutes, 0.7°/min from one session to the next. */
+        const val CHANGE = 0.5 / 60
+        const val SESSION = 0.7 / 60
+        /** The compass error wanders with the surroundings: degrees per √minute; and is this large (deg) to begin with. */
+        const val WANDER = 3.0
+        const val SIGMA = 12.0
+        /** A gyro at rest reads its bias this well: 0.3°/min (the Earth's own rotation is 0.25). */
+        const val STILL = 0.3 / 60
+        const val SPACING_NS = 20_000_000_000L
     }
 }

@@ -453,4 +453,18 @@
     <string name="way_debug_regrip">Re-gripping</string>
     <string name="way_debug_absolute">North known</string>
     <string name="way_debug_tilt">Up in device axes</string>
+    <string name="park_title">Remember where I parked</string>
+    <string name="park_desc">When you walk away after a drive, recording starts by itself, so you can be guided back to the car. It ends, and goes to History, when you drive again</string>
+    <string name="park_car_only">Only with Android Auto</string>
+    <string name="park_car_only_desc">When off, driving is told from GPS speed, so getting off a bus or out of a taxi counts too</string>
+    <string name="park_started">Parking spot recorded</string>
+    <string name="park_started_text">Recording your walk. Open to add a photo or the bay number</string>
+    <string name="park_blocked">Looks like you just parked</string>
+    <string name="park_blocked_text">Android did not allow starting in the background. Tap to start recording</string>
+    <string name="park_discard">Not parked, discard</string>
+    <string name="park_auto_note">Started by itself after parking. The start point is about 5–10 m from the car.</string>
+    <string name="park_need_basic">Needs the location and step permissions</string>
+    <string name="park_need_background">Location must be set to “Allow all the time” to notice parking with the screen off</string>
+    <string name="park_need_battery">Battery optimisation must be off, or Android may not let recording start in the background</string>
+    <string name="park_fix">Fix</string>
 </resources>
