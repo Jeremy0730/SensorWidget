@@ -340,6 +340,7 @@ class WayService : Service(), SensorEventListener {
     private var warnedMissed = -1
     /** Off the route on purpose (outdoors): straight to the start. Distances walked since leaving / rejoining it. */
     private var direct = false
+    private val away = AwayWatch()
     private var offSince = Double.NaN
     private var onSince = Double.NaN
 
@@ -792,7 +793,8 @@ class WayService : Service(), SensorEventListener {
      */
     private fun followRoute(len: Double, raw: Double, bearing: Double, outdoors: Boolean) {
         val m = matcher ?: return
-        if (planning) return
+        // Going straight to the start: the old route has no say in where the walker is.
+        if (planning || direct) return
         val ev = m.step(len, raw)
         m.progress().let { p -> log?.line("JP", p.seg, m.pos, p.toNext, p.remaining, m.lost, m.scale, m.sinceAnchor, if (m.straight) 1 else 0, raw) }
         when (ev) {
@@ -808,8 +810,21 @@ class WayService : Service(), SensorEventListener {
             null -> {}
         }
         // Outdoors GPS beats counting steps: keep the matcher where the filter says.
-        if (outdoors) { m.relocate(ekf.x, ekf.y, floor); return }
-        if (m.lost > 0) return
+        if (outdoors) {
+            m.relocate(ekf.x, ekf.y, floor)
+            away.offer(len, bearing, m.point().second)
+            if (away.against > AwayWatch.OUTDOORS_M) replanFromWalk()
+            return
+        }
+        if (m.lost > 0) { away.clear(); return }
+        // Not following the route: do not hold the position on it, and soon stop asking to.
+        // That takes a heading that is still comparable with the recorded one; otherwise only the turns count.
+        val here = m.point()
+        val fresh = trail.minByOrNull { if (it.floor == floor) hypot(it.x - here.first.x, it.y - here.first.y) else Double.MAX_VALUE }
+            ?.let { System.currentTimeMillis() - it.t <= WayMath.FRESH_MS } == true
+        val opposed = fresh && away.offer(len, bearing, here.second)
+        if (fresh && (away.against > AwayWatch.INDOORS_M || m.wayPast)) { replanFromWalk(); return }
+        if (opposed || m.missedTurn) return
         // Along-track uncertainty grows with the distance since the last confirmed junction.
         snapToRoute(1.5 + 0.05 * m.sinceAnchor)
         val legBearing = m.point().second
@@ -817,6 +832,15 @@ class WayService : Service(), SensorEventListener {
             val d = WayMath.angleDiff(bearing, legBearing)
             if (abs(d) < 30) ekf.heading(d, 8.0)
         }
+    }
+
+    /**
+     * The walker is plainly going somewhere else than the route says. If that is back along the way they came, guide
+     * along what is left of it; otherwise point straight at the start.
+     */
+    private fun replanFromWalk() {
+        log?.line("AWAY", away.against, matcher?.overshoot, x, y)
+        plan(kind, rerouted = true, fromWalk = true)
     }
 
     private fun snapToRoute(sigma: Double) {
@@ -1067,14 +1091,35 @@ class WayService : Service(), SensorEventListener {
         plan(k)
     }
 
-    private fun plan(k: ReturnKind, rerouted: Boolean = false) {
-        planning = true; matcher = null; publish(true)
-        val snap = trail.toList(); val cx = x; val cy = y; val cf = floor
+    private fun plan(k: ReturnKind, rerouted: Boolean = false, fromWalk: Boolean = false) {
+        planning = true; matcher = null; away.clear(); publish(true)
+        val snap = if (fromWalk) trail + back else trail.toList()
+        val drift = if (SystemClock.elapsedRealtime() - gpsGoodAt < 5000) 0.0 else WayMath.PDR_DRIFT
+        val cx = x; val cy = y; val cf = floor
+        var trimmed = 0
         scope.launch {
             val r = withContext(Dispatchers.Default) {
-                if (k == ReturnKind.BACKTRACK) WayMath.backtrack(snap + WPt(cx, cy, cf, 0)) else WayMath.shortest(snap, cx, cy, cf)
+                // Already on the way back when asking for it: do not lead back to the turning point first.
+                val kept = WayMath.trimRetrace(snap, drift)
+                trimmed = snap.size - kept.size
+                when {
+                    k != ReturnKind.BACKTRACK -> WayMath.shortest(kept, cx, cy, cf)
+                    // Starts at the outbound point next to the walker: the few metres between the two passes are
+                    // position error, not a leg to walk.
+                    trimmed > 0 -> WayMath.backtrack(kept)
+                    else -> WayMath.backtrack(snap + WPt(cx, cy, cf, 0))
+                }
             }
             if (mode != WayMode.RETURNING) return@launch
+            if (trimmed > 0) log?.line("TRIM", snap.size, trimmed, WayMath.length(r))
+            if (fromWalk && trimmed == 0) {
+                // Neither on the route nor back along the old way. The old route stays, to rejoin if they come back to it.
+                matcher = RouteMatcher(route); planning = false
+                direct = true; offSince = Double.NaN; onSince = Double.NaN
+                log?.line("DIRECT", 1, x, y, -1)
+                say { c -> c.getString(R.string.way_v_direct) }; buzz(); save(); publish(true)
+                return@launch
+            }
             route = r; instrs = WayMath.instructions(r); progress = null; announced.clear(); planning = false
             matcher = RouteMatcher(r); warnedLost = false; warnedMissed = -1
             guide(first = true, rerouted = rerouted)
@@ -1150,6 +1195,7 @@ class WayService : Service(), SensorEventListener {
                 direct = false; onSince = Double.NaN
                 log?.line("DIRECT", 0, x, y, near.second)
                 progress = WayNav.progress(route, x, y, floor, near.first); announced.clear()
+                matcher?.relocate(x, y, floor); away.clear()
                 say { c -> c.getString(R.string.way_v_back_on_route) }; publish(true)
             }
         } else onSince = Double.NaN

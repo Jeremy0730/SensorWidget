@@ -159,6 +159,9 @@ class RouteMatcher(private val route: List<RPt>) {
         return overshoot > 10 + 0.3 * expected
     }
 
+    /** So far past an unmade turn that the walker is clearly not following this route. */
+    val wayPast: Boolean get() = missedTurn && overshoot > 30 + 0.3 * (cum[nextGate()] - anchorCum)
+
     /** Index of the vertex the walker is heading to. */
     private fun segAt(p: Double): Int {
         val g = nextGate()
@@ -308,5 +311,30 @@ class RouteMatcher(private val route: List<RPt>) {
         const val END_TURN_M = 6.0
         /** Squared-σ score above which a candidate junction is not believed (e.g. it would skip several real turns). */
         const val MAX_SCORE = 9.0
+    }
+}
+
+/**
+ * Notices a walker going the opposite way to the route (pure, unit-tested). Holding the position on the route is only
+ * right while they follow it: recorded on a way back planned in the wrong direction, it pinned the position to one
+ * spot for 150 m while the walker went home.
+ */
+class AwayWatch {
+    /** Metres walked in a row against the route. */
+    var against = 0.0; private set
+
+    /** One step; [leg] is the bearing of the route here (null: a floor change). True if the step goes against it. */
+    fun offer(len: Double, bearing: Double, leg: Double?): Boolean {
+        val opposed = leg != null && abs(WayMath.angleDiff(leg, bearing)) > 110
+        against = if (opposed) against + len else 0.0
+        return opposed
+    }
+
+    fun clear() { against = 0.0 }
+
+    companion object {
+        /** Farther than this against the route is a choice, not the walker still turning round. */
+        const val INDOORS_M = 12.0
+        const val OUTDOORS_M = 20.0
     }
 }

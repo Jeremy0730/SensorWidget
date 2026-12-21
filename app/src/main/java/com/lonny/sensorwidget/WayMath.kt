@@ -30,6 +30,16 @@ enum class Turn { STRAIGHT, SLIGHT_LEFT, LEFT, SHARP_LEFT, SLIGHT_RIGHT, RIGHT, 
 data class Instr(val at: Int, val turn: Turn, val floorDelta: Int = 0, val via: FloorVia = FloorVia.WALK)
 
 object WayMath {
+    /** Drift between two passes of one street is allowed for up to this (parallel streets are farther apart). */
+    private const val MAX_DRIFT_M = 17.0
+    /**
+     * Without GPS, how long directions walked can still be compared with each other. Recorded: a Galaxy S23 held flat
+     * drifts 3° a minute (its own rotation vector too), i.e. 45° in this time; turns in sequence do not suffer from it.
+     */
+    const val FRESH_MS = 15 * 60_000L
+    /** Dead reckoning without GPS: metres of drift per metre walked. */
+    const val PDR_DRIFT = 0.06
+
     /** Compass bearing (degrees clockwise from north) of the vector (dx east, dy north). */
     fun bearing(dx: Double, dy: Double): Double = (Math.toDegrees(atan2(dx, dy)) + 360) % 360
 
@@ -105,6 +115,62 @@ object WayMath {
         val len2 = dx * dx + dy * dy
         if (len2 < 1e-9) return 0.0 to 0.0
         return (((px - a.x) * dx + (py - a.y) * dy) / len2).coerceIn(0.0, 1.0) to sqrt(len2)
+    }
+
+    /**
+     * The trail without what a walker already on the way back has behind them. Someone who turned round at C and only
+     * asked for the way back when nearly at B again has recorded A→B→C→B: played backwards that would send them to C
+     * first. If the last [retrace] metres run along an earlier stretch of the trail in the opposite direction, i.e.
+     * towards the start, the rest of the way is that stretch, and everything after it is dropped, whatever lies
+     * between (out and back, or a loop on the way). Crossing the old path, or walking it the same way again, does not
+     * count. [tol] is how far apart two passes of one street may be recorded; without GPS ([drift] > 0) that grows by
+     * [drift] metres per metre walked between the two (recorded indoors: 15-20 m apart after 290 m), and only passes
+     * walked within [FRESH_MS] of now are compared: after hours in a mall neither position nor heading means much.
+     */
+    fun trimRetrace(trail: List<WPt>, drift: Double = 0.0, tol: Double = 8.0, retrace: Double = 20.0): List<WPt> {
+        val n = trail.size
+        if (n < 8) return trail
+        val cum = DoubleArray(n)
+        for (i in 1 until n) cum[i] = cum[i - 1] + hypot(trail[i].x - trail[i - 1].x, trail[i].y - trail[i - 1].y)
+        val total = cum[n - 1]
+        val end = trail[n - 1]
+        fun gap(i: Int, k: Int) = if (trail[i].floor == trail[k].floor) hypot(trail[i].x - trail[k].x, trail[i].y - trail[k].y) else Double.MAX_VALUE
+
+        fun comparable(i: Int) = drift == 0.0 || end.t - trail[i].t <= FRESH_MS
+        fun apart(i: Int) = tol + minOf(drift * (total - cum[i]), MAX_DRIFT_M)
+        val tail = trail.indices.last { total - cum[it] >= retrace || it == 0 }
+
+        /** The last [retrace] metres, taken backwards, run along the trail forwards from [from]. */
+        fun retraces(from: Int): Boolean {
+            val ahead = (from until n).firstOrNull { cum[it] - cum[from] >= retrace } ?: return false
+            val back = bearing(end.x - trail[tail].x, end.y - trail[tail].y)
+            val out = bearing(trail[ahead].x - trail[from].x, trail[ahead].y - trail[from].y)
+            if (abs(angleDiff(out + 180, back)) > 40) return false
+            val near = apart(from)
+            var all = 0; var ok = 0
+            var k = n - 1
+            while (k >= 0 && total - cum[k] <= retrace) {
+                val s = total - cum[k] // this far back from the end ~ this far on from [from], give or take
+                all++
+                var q = from
+                while (q < k && cum[q] - cum[from] <= s + tol / 2) {
+                    if (cum[q] - cum[from] >= s - tol / 2 && gap(q, k) <= near) { ok++; break }
+                    q++
+                }
+                k--
+            }
+            return ok >= 0.9 * all
+        }
+
+        var i = 0
+        while (i < n && total - cum[i] >= 2 * retrace) {
+            if (!comparable(i) || gap(i, n - 1) > apart(i)) { i++; continue }
+            // One pass by the present position: its closest point stands for it. Earliest pass first (drops the most).
+            var best = i
+            while (i < n && total - cum[i] >= 2 * retrace && gap(i, n - 1) <= apart(i)) { if (gap(i, n - 1) < gap(best, n - 1)) best = i; i++ }
+            if (trail[best].floor == end.floor && retraces(best)) return trail.subList(0, best + 1)
+        }
+        return trail
     }
 
     /** The trail walked backwards, simplified. The floor transition carries the reversed [FloorVia]. */
