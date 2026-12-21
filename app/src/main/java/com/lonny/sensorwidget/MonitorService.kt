@@ -45,6 +45,7 @@ class MonitorService : Service(), SensorEventListener {
     private var hasGravity = false
     private var hasGeomag = false
     private var running = false
+    private val park by lazy { ParkWatch(this) }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -75,12 +76,14 @@ class MonitorService : Service(), SensorEventListener {
         )
         registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
         CarState.observe(this) // auto-start the speed monitor when Android Auto connects
+        park.sync()
         if (getSystemService(PowerManager::class.java).isInteractive || !Prefs.pauseScreenOff(this)) resume() else sampleAndPublish()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RELOAD) {
             // Settings or widget configuration changed: re-evaluate sensors and refresh immediately.
+            park.sync()
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, lctx().getString(R.string.notif_channel), NotificationManager.IMPORTANCE_MIN))
             if (running) { running = false; sm.unregisterListener(this); handler.removeCallbacks(tick); resume() }
@@ -90,7 +93,7 @@ class MonitorService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
-        pause()
+        pause(); park.stop()
         unregisterReceiver(screenReceiver)
         super.onDestroy()
     }

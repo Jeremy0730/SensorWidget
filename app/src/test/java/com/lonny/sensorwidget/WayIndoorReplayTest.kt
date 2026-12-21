@@ -35,14 +35,20 @@ class WayIndoorReplayTest {
             Variant("grid10 noise.1", 0.1, null, 10.0),
             Variant("mag40 grid10 noise.05", 0.05, 40.0, 10.0),
         )
-        for (f in files) one(File(f), variants)
+        // WAYBIAS: gyro bias: none, mag (learned on the way), warm (the same, starting with what the last mag run learned),
+        // carry (from one log to the next, as the app does; logs of one phone in order).
+        for (f in files) for (b in (System.getenv("WAYBIAS") ?: "none").split(';')) one(File(f), variants, b)
     }
 
-    private fun one(file: File, variants: List<Variant>) {
+    private var learned: DoubleArray? = null
+
+    private fun one(file: File, variants: List<Variant>, learn: String) {
         val rows = file.readLines().map { it.split(',') }
         val steps = ArrayList<Step>(); val mags = ArrayList<Mag>()
         val att = GyroAttitude(); val dir = WalkDirection(); val grip = GripAngle(); val axis = WalkAxis(110)
         val attHist = AttitudeHistory(); val stepDir = StepDirection(); val relock = GripRelock()
+        val bias = GyroBias().apply { if (learn == "warm" || learn == "carry") learned?.let { load(it) } }; val biasLog = ArrayList<String>(); val t00 = rows.first()[1].toLong()
+        var tickT = 0L; var lastW = 0L; var restFrom = 0L; val rest = DoubleArray(4); val rests = ArrayList<String>()
         val hist = MotionHistory(4000); val m = FloatArray(9)
         var viewing = false; var have = false; var last = -1L; var lastMag = 0L
         fun stepAt(t: Long, len: Double, system: Boolean) {
@@ -64,6 +70,8 @@ class WayIndoorReplayTest {
         // Walks recorded before the app had its own step detector: fill in what the system one missed, as the app does now.
         val sys = ArrayList<Pair<Long, Double>>(); var qn = 0
         val fill = rows.none { it[0] == "SO" }; val k = rows.first()[2].toDouble(); var polled = 0L; var filled = 0
+        // WAYDUMP=dir: heading error samples with how long each device axis pointed up, to tell a gyro bias from other causes.
+        val tilt = ArrayList<DoubleArray>(); val iu = DoubleArray(3); var tiltT = 0L
         for (r in rows) when (r[0]) {
             "Q" -> {
                 val q = floatArrayOf(r[3].toFloat(), r[4].toFloat(), r[5].toFloat(), r[6].toFloat())
@@ -78,15 +86,31 @@ class WayIndoorReplayTest {
             }
             "W" -> {
                 val t = r[2].toLong()
-                att.gyro(t, r[3].toDouble(), r[4].toDouble(), r[5].toDouble())
+                lastW = t; if (restFrom != 0L) { for (i in 0..2) rest[i] += r[3 + i].toDouble(); rest[3] += 1.0 }
+                val b = DoubleArray(3) { Math.toRadians(bias.applied[it]) }
+                att.gyro(t, r[3].toDouble() - b[0], r[4].toDouble() - b[1], r[5].toDouble() - b[2])
                 if (att.ready) {
                     att.matrix(m); have = true; attHist.add(t, m)
+                    if (tickT != 0L) bias.tick((t - tickT) / 1e9, m[6].toDouble(), m[7].toDouble(), m[8].toDouble()); tickT = t
+                    if (biasLog.size <= (t - t00) / 300_000_000_000L) biasLog += (0..2).joinToString("/") { "%+.1f".format(bias.applied[it] * 60) } + "(%+.1f±%.1f)".format(bias.value[2] * 60, bias.sigma(2))
+                    if (tiltT != 0L && t - tiltT < 100_000_000L) for (i in 0..2) iu[i] += m[6 + i] * (t - tiltT) / 1e9
+                    tiltT = t
+                    if (tilt.isEmpty() || t - tilt.last()[0] > 1e9) tilt += doubleArrayOf(t.toDouble(), iu[0], iu[1], iu[2], if (viewing) 1.0 else 0.0)
                     val h = dir.update(t, m)
                     if (viewing) grip.viewing(h, dir.pointing)
                     if (!h.isNaN()) hist.addHeading(t, h)
                 }
             }
-            "V" -> if (r[3] == "view") viewing = r[4] == "1"
+            "V" -> if (r[3] == "view") viewing = r[4] == "1" else if (r[3] == "still") {
+                if (r[4] == "1") { rest.fill(0.0); restFrom = lastW }
+                else if (restFrom != 0L) {
+                    if (learn != "none" && rest[3] > 0) {
+                        val (x, y, z) = (0..2).map { Math.toDegrees(rest[it] / rest[3]) }
+                        if (bias.still(x, y, z, (lastW - restFrom) / 1e9)) rests += "%.0fs:%+.1f/%+.1f/%+.1f".format((lastW - restFrom) / 1e9, x * 60, y * 60, z * 60)
+                    }
+                    restFrom = 0L
+                }
+            }
             "A" -> if (have && r.size > 8) attHist.at(r[2].toLong())?.let { q ->
                 val lx = r[6].toDouble(); val ly = r[7].toDouble(); val lz = r[8].toDouble()
                 val wx = q[0] * lx + q[1] * ly + q[2] * lz; val wy = q[3] * lx + q[4] * ly + q[5] * lz
@@ -105,6 +129,7 @@ class WayIndoorReplayTest {
             "MAG" -> if (have && viewing && (r[6] == "1" || r[6] == "true") && r[2].toLong() - lastMag > 2_000_000_000L) attHist.at(r[2].toLong())?.let { q ->
                 lastMag = r[2].toLong()
                 val x = r[3].toDouble(); val y = r[4].toDouble(); val z = r[5].toDouble()
+                if (learn != "none") bias.north(lastMag, -WayMath.bearing(q[0] * x + q[1] * y + q[2] * z, q[3] * x + q[4] * y + q[5] * z))
                 mags += Mag(lastMag, -WayMath.bearing(q[0] * x + q[1] * y + q[2] * z, q[3] * x + q[4] * y + q[5] * z))
             }
             "S", "SF", "SO" -> stepAt(r[2].toLong(), r[3].toDouble(), r[0] == "S")
@@ -112,8 +137,9 @@ class WayIndoorReplayTest {
         val gr = rows.filter { it[0] == "GR" && it[5].toDouble() <= 12 }
         val la0 = gr.firstOrNull()?.get(3)?.toDouble() ?: 0.0; val lo0 = gr.firstOrNull()?.get(4)?.toDouble() ?: 0.0
         val truth = gr.map { Triple(it[2].toLong(), (it[4].toDouble() - lo0) * 111320 * cos(Math.toRadians(la0)), (it[3].toDouble() - la0) * 110540) }
+        if (learn == "mag" || learn == "carry") learned = bias.save()
         val walked = steps.sumOf { it.len }
-        println("=== ${file.name}: ${steps.size} steps ($filled filled in), %.0f m of %.0f m by GNSS, ${mags.size} compass readings, ${truth.size} good fixes, ${att.gaps} gaps, GNSS start-end %s m".format(walked, gnssLength(truth),
+        println("=== [bias: $learn] z every 5 min ${biasLog.joinToString(" ")} end %+.1f±%.1f, at rest ${rests.take(12)} (${rests.size})".format(bias.value[2] * 60, bias.sigma(2)) + "\n    ${file.name}: ${steps.size} steps ($filled filled in), %.0f m of %.0f m by GNSS, ${mags.size} compass readings, ${truth.size} good fixes, ${att.gaps} gaps, GNSS start-end %s m".format(walked, gnssLength(truth),
             if (truth.size < 2) "-" else "%.0f".format(hypot(truth.last().second - truth.first().second, truth.last().third - truth.first().third))))
         // Where the heading error comes from: per 3 min, the direction walked by GNSS minus ours (without corrections),
         // and what the compass said the correction should be.
@@ -133,6 +159,17 @@ class WayIndoorReplayTest {
                 val gl = gnssLength(truth.filter { it.first in a until b }); val sl = steps.filter { it.t in a until b }.sumOf { it.len }
                 if (own.isNotEmpty()) extra += "${w * 3}min:%s/%.2f".format(med(sys.filter { it.first in a until b }.map { it.second }), gl / sl)
                 if (own.isNotEmpty()) line += "${w * 3}min:${med(own)}/${med(mags.filter { it.t in a until b }.map { WayMath.angleDiff(f0, it.measured) })}"
+            }
+            System.getenv("WAYDUMP")?.let { d ->
+                File(d, "err-" + file.name).printWriter().use { w ->
+                    fun line(kind: String, t: Long, e: Double) = tilt.lastOrNull { it[0] <= t }?.let { u -> w.println("$kind,${(t - t0) / 1e9},$e,${u[1]},${u[2]},${u[3]},${u[4]}") }
+                    for (s in steps) {
+                        val p = truth.lastOrNull { it.first <= s.t - 4_000_000_000L } ?: continue; val q = truth.firstOrNull { it.first >= s.t + 4_000_000_000L } ?: continue
+                        if (q.first - p.first < 12_000_000_000L && hypot(q.second - p.second, q.third - p.third) > 6 && abs(s.turn) < 10)
+                            line("g", s.t, WayMath.angleDiff(s.head + s.grip + f0, WayMath.bearing(q.second - p.second, q.third - p.third)))
+                    }
+                    for (z in mags) line("m", z.t, WayMath.angleDiff(f0, z.measured))
+                }
             }
             println("  heading error/compass: " + line.joinToString(" "))
             println("  system attitude yaw vs ours / GNSS-to-step length: " + extra.joinToString(" "))

@@ -15,6 +15,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.location.Location
 import android.os.Build
 import android.os.IBinder
@@ -26,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -115,6 +118,8 @@ data class WayState(
     val direct: Boolean = false,
     /** Ties the track frame to the map, once it is north-up and GPS has been seen. */
     val geo: GeoRef? = null,
+    /** Started by itself after parking ([ParkWatch]). */
+    val auto: Boolean = false,
 )
 
 /** Local track frame (metres, north-up) ↔ latitude / longitude: track point ([ax0], [ay0]) is at ([lat0], [lon0]). */
@@ -138,6 +143,10 @@ object WayPrefs {
     /** Earth's field strength (µT) where the user last had GPS; 0 if unknown. */
     fun field(c: Context) = p(c).getFloat("way_field", 0f).toDouble()
     fun setField(c: Context, uT: Double) { p(c).edit().putFloat("way_field", uT.toFloat()).apply() }
+    /** What [GyroBias] learned, for this phone only (settings may be restored from a backup of another one). */
+    fun gyroBias(c: Context): DoubleArray? = p(c).getString("way_gyro_bias", null)?.split('|')?.takeIf { it.size == 2 && it[0] == Build.MODEL }
+        ?.let { s -> runCatching { s[1].split(',').map { it.toDouble() }.toDoubleArray() }.getOrNull() }
+    fun setGyroBias(c: Context, a: DoubleArray) { p(c).edit().putString("way_gyro_bias", Build.MODEL + "|" + a.joinToString(",")).apply() }
     fun kSource(c: Context) = p(c).getString("way_k_src", "").orEmpty()
     fun setK(c: Context, k: Double, src: String) { p(c).edit().putFloat("way_k", k.toFloat()).putString("way_k_src", src).apply() }
     fun setHeight(c: Context, cm: Int) { p(c).edit().putInt("way_height", cm).apply(); setK(c, WayCalib.kForHeight(cm), "height") }
@@ -175,6 +184,7 @@ class WayService : Service(), SensorEventListener {
         const val ACTION_MARK = "mark"
         const val ACTION_AT_MARK = "at_mark"
         const val ACTION_CLOSE_TEST = "close_test"
+        const val ACTION_DISCARD = "discard"
         val state = MutableStateFlow(WayState())
         /** Filled only while the debug page is open ([debugOn]). */
         val debug = MutableStateFlow<WayDebug?>(null)
@@ -196,6 +206,9 @@ class WayService : Service(), SensorEventListener {
 
         /** Outdoors (GPS), this far from the route for 20 m of walking means another way home was chosen. */
         private const val OFF_ROUTE_M = 15.0
+        /** An automatic recording may run all day: this long without a step GPS and raw logging pause, then all sensors. */
+        private const val REST_MS = 5 * 60_000L
+        private const val SLEEP_MS = 60 * 60_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -218,6 +231,12 @@ class WayService : Service(), SensorEventListener {
     private var steps = 0; private var distance = 0.0
     private val marks = ArrayList<Mark>()
     private var test = false
+    private var auto = false
+    // Saving power in automatic recordings (see [restCheck]).
+    private var activeAt = 0L
+    private var resting = false
+    private var asleep = false
+    private var uiShown = false
     /** Last point known to be right in the recorded frame (start, return start, confirmed landmark). */
     private var anchorX = 0.0; private var anchorY = 0.0; private var anchorFloor = 0
     private val announcedMarks = HashSet<Int>()
@@ -254,10 +273,10 @@ class WayService : Service(), SensorEventListener {
      * Attitude: our own, integrated from the raw gyroscope ([GyroAttitude]); the system rotation vector only supplies
      * the tilt. Without a gyroscope, the system rotation vector is used as it is.
      */
-    private val att = GyroAttitude()
+    private var att = GyroAttitude()
     private var useGyro = false
     /** Walking direction from the gait-cycle averaged phone direction, and the grip angle between the two. */
-    private val walkDir = WalkDirection()
+    private var walkDir = WalkDirection()
     private val grip = GripAngle()
     private var expectedField = 0.0
     private val walkAxis = WalkAxis(110) // ~2 s: a full gait cycle (two steps)
@@ -287,8 +306,12 @@ class WayService : Service(), SensorEventListener {
     // Gyro drift: while the phone lies still any change of yaw is drift; it is cancelled and its rate learned.
     private var gyroMag = 1.0; private var linMag = 1.0
     private var stillSince = 0L
-    private var stillDrift = 0.0; private var stillTime = 0.0
-    private var driftRate = 0.0 // deg/s
+    private var stillTime = 0.0
+    private var stillX = 0.0; private var stillY = 0.0; private var stillZ = 0.0 // summed raw gyro while still (rad/s)
+    private var stillN = 0
+    /** The gyro's own constant error, learned from the compass and from lying still, kept between sessions. */
+    private val bias = GyroBias()
+    private var lastBiasMag = 0L
     private var lastRotNs = 0L
     // Building grid snapping.
     private val grid = GridHeading()
@@ -357,15 +380,19 @@ class WayService : Service(), SensorEventListener {
         sm = getSystemService(SensorManager::class.java)
         k = WayPrefs.k(this)
         expectedField = WayPrefs.field(this)
+        WayPrefs.gyroBias(this)?.let { bias.load(it) }
         registerReceiver(screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_USER_PRESENT)
         })
-        onUi = { shown -> log?.line("UI", SystemClock.elapsedRealtimeNanos(), if (shown) 1 else 0) }
+        onUi = { shown -> uiShown = shown; if (shown) { activeAt = SystemClock.elapsedRealtime(); wakeUp() }; log?.line("UI", SystemClock.elapsedRealtimeNanos(), if (shown) 1 else 0) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (asleep && intent != null) wakeUp()
         when (intent?.action) {
-            ACTION_START -> if (mode == WayMode.IDLE) begin(intent.getStringExtra("note").orEmpty(), intent.getBooleanExtra("test", false))
+            ACTION_START -> if (mode == WayMode.IDLE) begin(intent.getStringExtra("note").orEmpty(), intent.getBooleanExtra("test", false), intent.getBooleanExtra("auto", false))
+            // From a notification that may be old: only ever an automatic recording.
+            ACTION_DISCARD -> { if (mode == WayMode.IDLE) { if (!hasSession(this)) stopSelf() } else if (auto) finishSession(discard = true); return START_NOT_STICKY }
             ACTION_MARK -> if (mode != WayMode.IDLE) addMark(intent.getStringExtra("label").orEmpty())
             ACTION_AT_MARK -> if (mode != WayMode.IDLE) atMark(intent.getIntExtra("id", -1))
             ACTION_CLOSE_TEST -> if (mode != WayMode.IDLE) { closeTest(); return START_NOT_STICKY }
@@ -385,8 +412,8 @@ class WayService : Service(), SensorEventListener {
 
     // ================= lifecycle =================
 
-    private fun begin(n: String, isTest: Boolean) {
-        started = System.currentTimeMillis(); note = n; photo = null; test = isTest
+    private fun begin(n: String, isTest: Boolean, isAuto: Boolean = false) {
+        started = System.currentTimeMillis(); note = n; photo = null; test = isTest; auto = isAuto
         marks.clear(); anchorX = 0.0; anchorY = 0.0; anchorFloor = 0
         trail.clear(); x = 0.0; y = 0.0; floor = 0; steps = 0; distance = 0.0
         back.clear(); backSnapshot = emptyList(); direct = false; stepDir.clear(); relock.clear()
@@ -395,7 +422,8 @@ class WayService : Service(), SensorEventListener {
         trail += WPt(0.0, 0.0, 0, started); trailSnapshot = trail.toList(); trailGood = 0
         mode = WayMode.RECORDING
         if (!startSensors()) { stopSelf(); return }
-        log = WayLog(this, started).also { it.line("START", k, if (test) 1 else 0); logDevice(it) }
+        log = WayLog(this, started, auto).also { it.line("START", k, if (test) 1 else 0, if (auto) 1 else 0); logDevice(it) }
+        startRestCheck()
         save(); publish(true)
     }
 
@@ -409,7 +437,7 @@ class WayService : Service(), SensorEventListener {
             if (o.has("decl")) declination = o.getDouble("decl")
             if (o.has("lat0")) { lat0 = o.getDouble("lat0"); lon0 = o.getDouble("lon0"); ax0 = o.getDouble("ax0"); ay0 = o.getDouble("ay0") }
             steps = o.optInt("steps"); distance = o.optDouble("dist", 0.0)
-            test = o.optBoolean("test"); driftRate = o.optDouble("drift", 0.0)
+            test = o.optBoolean("test"); auto = o.optBoolean("auto")
             o.optJSONArray("ekf")?.let { e -> ekf.load(DoubleArray(8) { e.getDouble(it) }) }
             gpsUsed = o.optBoolean("gpsUsed"); reframe = true
             o.optJSONArray("grid")?.let { g -> grid.restore(DoubleArray(3) { g.getDouble(it) }) }
@@ -427,18 +455,24 @@ class WayService : Service(), SensorEventListener {
         trailSnapshot = trail.toList(); backSnapshot = back.toList()
         mode = WayMode.RECORDING
         if (!startSensors()) { stopSelf(); return }
-        log = WayLog(this, started).also { it.line("RESTORE", k); logDevice(it) }
+        log = WayLog(this, started, auto).also { it.line("RESTORE", k); logDevice(it) }
+        startRestCheck()
         publish(true)
     }
 
     private fun startSensors(): Boolean {
-        startNs = SystemClock.elapsedRealtimeNanos()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, LocaleHelper.wrap(this).getString(R.string.tool_way), NotificationManager.IMPORTANCE_LOW))
         try {
             ServiceCompat.startForeground(this, NOTIF_ID, notification(),
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
         } catch (e: Exception) { return false }
+        registerSensors()
+        return true
+    }
+
+    private fun registerSensors() {
+        startNs = SystemClock.elapsedRealtimeNanos()
         val rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         rv?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
@@ -448,17 +482,67 @@ class WayService : Service(), SensorEventListener {
         // Height: barometer if the phone has one; otherwise lifts are detected from vertical acceleration.
         sm.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let { hasBaro = sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         locator = Locator(this, 1000) { onGps(it) }.also { it.start() }
-        return true
     }
 
-    private fun finishSession() {
+    // ---- automatic recordings: a car parked at work must not cost a day of sensors ----
+
+    private fun startRestCheck() {
+        activeAt = SystemClock.elapsedRealtime()
+        if (auto) scope.launch { while (true) { delay(60_000); restCheck() } }
+    }
+
+    /**
+     * Without steps for [REST_MS] GPS and the raw log pause; the gyro keeps the heading for as long as a meal takes.
+     * After [SLEEP_MS] all sensors stop until the phone is moved; the heading then starts over from the compass or GPS.
+     */
+    private fun restCheck() {
+        if (mode != WayMode.RECORDING || uiShown || asleep) return
+        val idle = SystemClock.elapsedRealtime() - activeAt
+        if (idle >= REST_MS && !resting) { log?.line("REST", 1); log?.paused = true; resting = true; locator?.stop(); save() }
+        if (idle >= SLEEP_MS) {
+            asleep = true
+            sm.unregisterListener(this)
+            sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)?.let { sm.requestTriggerSensor(motion, it) }
+            if (stepsPermitted(this)) sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let { sm.registerListener(sleepSteps, it, SensorManager.SENSOR_DELAY_NORMAL) }
+            save()
+        }
+    }
+
+    private fun wakeUp() {
+        if (mode == WayMode.IDLE) return
+        if (asleep) {
+            asleep = false
+            sm.unregisterListener(sleepSteps)
+            sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)?.let { sm.cancelTriggerSensor(motion, it) }
+            // The attitude's frame is a new one, as after a restart of the service.
+            att = GyroAttitude(); attGaps = 0; walkDir = WalkDirection(); hasRot = false; lastRotNs = 0L
+            attHist.clear(); stepDir.clear(); relock.clear(); magWatch.clear(); lastEst = null; bias.reframe()
+            lastStepNs = 0L; lastSysStepNs = 0L; stillSince = 0L; reframe = true; gpsAlign = null
+            altSmooth = Double.NaN; floorAlt = Double.NaN; altChangeSince = 0L; liftActive = false; liftLastNs = 0L; preBuf.clear()
+            log?.paused = false; log?.line("SLEEP", 0)
+            // Moved without walking (turned over on the desk): back to sleep soon.
+            activeAt = SystemClock.elapsedRealtime() - SLEEP_MS + 3 * 60_000L
+            resting = false
+            registerSensors()
+        } else if (resting) { resting = false; locator?.start(); log?.paused = false; log?.line("REST", 0) }
+    }
+
+    private val motion = object : TriggerEventListener() { override fun onTrigger(e: TriggerEvent?) { if (asleep) wakeUp() } }
+    private val sleepSteps = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) { if (asleep) wakeUp() }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    }
+
+    private fun finishSession(discard: Boolean = false) {
         // Step length learned against GPS this session: keep it for next time (only once it is well determined).
         if (gpsUsed && ekf.p[3][3] < 0.03 * 0.03 && abs(ekf.scale - 1) > 0.02)
             WayPrefs.setK(this, (k * ekf.scale).coerceIn(0.3, 0.7), "gps")
-        sm.unregisterListener(this); locator?.stop()
-        log?.line("END", steps, distance, x, y, floor); log?.close(); log = null
+        stopSensing()
+        getSystemService(NotificationManager::class.java).cancel(ParkWatch.NOTIF_ID)
+        log?.paused = false; log?.line("END", steps, distance, x, y, floor); log?.close(); log = null
         // Keep the walk (path both ways, landmarks, note, photo) in the history instead of throwing it away.
-        if (!test && steps > 0) runCatching { save(); WayHistory.archive(this, sessionFile(this), photoFile(this), System.currentTimeMillis()) }
+        // Automatic ones only if somebody really walked off.
+        if (!discard && !test && steps > (if (auto && marks.isEmpty() && note.isBlank() && photo == null) 20 else 0)) runCatching { save(); WayHistory.archive(this, sessionFile(this), photoFile(this), System.currentTimeMillis()) }
         sessionFile(this).delete(); photoFile(this).delete()
         mode = WayMode.IDLE
         state.value = WayState()
@@ -466,8 +550,14 @@ class WayService : Service(), SensorEventListener {
         stopSelf()
     }
 
+    private fun stopSensing() {
+        sm.unregisterListener(this); sm.unregisterListener(sleepSteps); locator?.stop()
+        sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)?.let { sm.cancelTriggerSensor(motion, it) }
+        asleep = false
+    }
+
     override fun onDestroy() {
-        sm.unregisterListener(this); locator?.stop()
+        stopSensing()
         runCatching { unregisterReceiver(screenReceiver) }
         onUi = null
         if (mode != WayMode.IDLE) save()
@@ -490,7 +580,9 @@ class WayService : Service(), SensorEventListener {
             Sensor.TYPE_GYROSCOPE -> {
                 gyroMag = sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble())
                 if (useGyro) {
-                    att.gyro(e.timestamp, e.values[0].toDouble(), e.values[1].toDouble(), e.values[2].toDouble())
+                    val b = bias.applied
+                    att.gyro(e.timestamp, e.values[0] - Math.toRadians(b[0]), e.values[1] - Math.toRadians(b[1]), e.values[2] - Math.toRadians(b[2]))
+                    if (stillSince != 0L) { stillX += e.values[0]; stillY += e.values[1]; stillZ += e.values[2]; stillN++ }
                     logGap()
                     if (att.ready) { att.matrix(rot); onAttitude(e.timestamp) }
                 }
@@ -557,6 +649,7 @@ class WayService : Service(), SensorEventListener {
         if (h.isNaN()) return
         if (!hasRot) { psi = h; hasRot = true; return }
         psi = h
+        if (useGyro) bias.tick(dt, rot[6].toDouble(), rot[7].toDouble(), rot[8].toDouble())
         trackDrift(dPsi, dt)
         // "Viewing": screen up or upright in front of the face, held steadily for a moment (not swinging).
         gyroSmooth = 0.9 * gyroSmooth + 0.1 * gyroMag
@@ -596,29 +689,34 @@ class WayService : Service(), SensorEventListener {
 
     /**
      * Gyro drift. When the phone is truly at rest (tiny rotation rate and acceleration, no steps) the heading cannot
-     * really be changing, so any yaw change is drift: cancel it and learn its rate. While moving, subtract the learned
-     * rate × elapsed time (integrating the bias out).
+     * really be changing, so any yaw change is drift: cancel it, and what the gyro reads then is its bias ([GyroBias]),
+     * which is taken off every sample from then on.
      */
     private fun trackDrift(dYaw: Double, dt: Double) {
         if (dt <= 0) return
         val now = SystemClock.elapsedRealtime()
         val still = gyroMag < 0.015 && linMag < 0.12 && now - lastStepAt > 1500
         if (still) {
-            if (stillSince == 0L) { stillSince = now; stillDrift = 0.0; stillTime = 0.0; publish(true) }
-            if (!loggedStill) { loggedStill = true; log?.line("V", lastRotNs, "still", 1, driftRate) }
+            if (stillSince == 0L) { stillSince = now; stillTime = 0.0; stillX = 0.0; stillY = 0.0; stillZ = 0.0; stillN = 0; publish(true) }
+            if (!loggedStill) { loggedStill = true; log?.line("V", lastRotNs, "still", 1, bias.applied[2]) }
             if (now - stillSince > 1000) {
                 frameOffset -= dYaw // cancel: the phone is not turning
-                stillDrift += dYaw; stillTime += dt
+                stillTime += dt
             }
         } else {
-            if (stillSince != 0L && stillTime >= 3.0) {
-                val rate = (stillDrift / stillTime).coerceIn(-0.05, 0.05)
-                driftRate = 0.6 * driftRate + 0.4 * rate
+            if (useGyro && stillSince != 0L && stillN > 0) {
+                fun mean(sum: Double) = Math.toDegrees(sum / stillN)
+                if (bias.still(mean(stillX), mean(stillY), mean(stillZ), stillTime)) biasLearned("still")
             }
             if (stillSince != 0L) { stillSince = 0L; publish(true) }
-            if (loggedStill) { loggedStill = false; log?.line("V", lastRotNs, "still", 0, driftRate) }
-            frameOffset -= driftRate * dt
+            if (loggedStill) { loggedStill = false; log?.line("V", lastRotNs, "still", 0, bias.applied[2]) }
         }
+    }
+
+    private fun biasLearned(from: String) {
+        WayPrefs.setGyroBias(this, bias.save())
+        val v = bias.value; val a = bias.applied
+        log?.line("GB", lastRotNs, from, v[0] * 60, v[1] * 60, v[2] * 60, bias.sigma(0), bias.sigma(1), bias.sigma(2), a[0] * 60, a[1] * 60, a[2] * 60)
     }
 
     private fun onMag(e: SensorEvent) {
@@ -637,6 +735,12 @@ class WayService : Service(), SensorEventListener {
         val northInGame = WayMath.bearing(wx.toDouble(), wy.toDouble())
         val measured = -northInGame + (declination ?: 0.0)
         compassPhone = gameHeading + measured; compassAt = SystemClock.elapsedRealtime()
+        // How north turns in the gyro's frame over minutes is the gyro's bias. Only while walking: readings from one spot
+        // all share its disturbance.
+        if (useGyro && viewing && e.timestamp - lastBiasMag > 2_000_000_000L && compassAt - lastStepAt < 2000) {
+            lastBiasMag = e.timestamp
+            if (bias.north(e.timestamp, -northInGame)) biasLearned("mag")
+        }
         if (reframe) {
             frameOffset = measured - ekf.biasDeg; reframe = false; absolute = true; matcher?.resetHeading()
         } else if (!absolute) {
@@ -735,6 +839,7 @@ class WayService : Service(), SensorEventListener {
         val now = SystemClock.elapsedRealtime()
         val prevT = if (lastStepNs != 0L && tNs - lastStepNs < 2_000_000_000L) lastStepNs else tNs - 600_000_000L
         lastStepNs = tNs
+        activeAt = now; if (resting) wakeUp()
         stepDir.step(tNs)
         // Heading over the step: the body turns during it, so use the middle of the step for its direction and the
         // amount of turning to recognise pivots; the acceleration swing recognises weak, hesitant steps.
@@ -1228,9 +1333,9 @@ class WayService : Service(), SensorEventListener {
             mode, steps, distance, x, y, floor, ((gameHeading + frameOffset + ekf.biasDeg) % 360 + 360) % 360,
             compassOk, absolute, gpsAcc, hasBaro,
             trailSnapshot, note, photo, started, kind, route, instrs, progress, arrived, planning, floorEvent,
-            marks.toList(), test, grid.axis(), driftRate * 60, WayCalib.typicalStep(k) * ekf.scale, stillSince != 0L,
+            marks.toList(), test, grid.axis(), bias.applied[2] * 60, WayCalib.typicalStep(k) * ekf.scale, stillSince != 0L,
             ekf.biasSigmaDeg, now - gpsGoodAt < 5000,
-            backSnapshot, direct, if (absolute && !reframe && !lat0.isNaN()) GeoRef(lat0, lon0, ax0, ay0) else null,
+            backSnapshot, direct, if (absolute && !reframe && !lat0.isNaN()) GeoRef(lat0, lon0, ax0, ay0) else null, auto,
         )
         if (force) getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification())
     }
@@ -1241,7 +1346,7 @@ class WayService : Service(), SensorEventListener {
         val o = JSONObject()
             .put("started", started).put("note", note).put("photo", photo ?: "")
             .put("frame", frameOffset).put("abs", absolute).put("steps", steps).put("dist", distance)
-            .put("test", test).put("drift", driftRate).put("grid", JSONArray().apply { grid.state().forEach { put(it) } })
+            .put("test", test).put("auto", auto).put("grid", JSONArray().apply { grid.state().forEach { put(it) } })
             .put("anx", anchorX).put("any", anchorY).put("anf", anchorFloor)
             .put("ekf", JSONArray().apply { ekf.save().forEach { put(it) } }).put("gpsUsed", gpsUsed)
             .put("marks", JSONArray().apply { marks.forEach { m -> put(JSONArray().put(m.id).put(m.x).put(m.y).put(m.floor).put(m.label).put(m.t)) } })

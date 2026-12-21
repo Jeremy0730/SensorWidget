@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Noticing the walk away from the car with the screen off. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Only to list both SIMs (and carrier names) in the signal card; signal strength itself needs no permission. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <!-- In-app update: hand the downloaded release APK to the system installer. -->

@@ -208,6 +208,8 @@ private fun WayIdle(permTick: Int, requestPerms: () -> Unit) {
             Text(stringResource(R.string.way_need_perm), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
     }
+    Spacer(Modifier.height(12.dp))
+    ParkSettingCard(permTick)
     HistorySection()
     AccuracySection(hasLoc && hasSteps, requestPerms)
     SectionTitle(stringResource(R.string.way_tips_title))
@@ -227,6 +229,15 @@ private fun WayRecording(s: WayState) {
             Spacer(Modifier.height(10.dp))
             Button({ WayService.send(ctx, WayService.ACTION_CLOSE_TEST) }, Modifier.fillMaxWidth().height(56.dp), enabled = s.steps > 0) {
                 Text(stringResource(R.string.way_test_back))
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+    if (s.auto) {
+        AppCard(Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.park_auto_note), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton({ WayService.send(ctx, WayService.ACTION_DISCARD) }) { Text(stringResource(R.string.park_discard)) }
             }
         }
         Spacer(Modifier.height(12.dp))

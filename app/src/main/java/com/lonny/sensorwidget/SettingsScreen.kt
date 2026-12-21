@@ -175,6 +175,10 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
             }
         }
 
+        // ---------- parking ----------
+        SectionTitle(stringResource(R.string.tool_way))
+        ParkSettingCard(resumeTick)
+
         // ---------- background ----------
         SectionTitle(stringResource(R.string.set_background))
         AppCard(Modifier.fillMaxWidth()) {
