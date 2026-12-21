@@ -173,4 +173,15 @@ class WayMatchTest {
         m.relocate(1.0, 10.0, 0)
         assertEquals(10.0, m.progress().remaining, 0.01)
     }
+
+    @Test
+    fun awayWatchCountsOnlyWalkingAgainstTheRoute() {
+        val w = AwayWatch()
+        repeat(20) { assertTrue(!w.offer(0.7, 40.0, 0.0)) } // heading error, or a side street
+        assertEquals(0.0, w.against, 1e-9)
+        repeat(20) { assertTrue(w.offer(0.7, 200.0, 10.0)) }
+        assertTrue(w.against > AwayWatch.INDOORS_M)
+        w.offer(0.7, 10.0, 10.0)
+        assertEquals(0.0, w.against, 1e-9)
+    }
 }

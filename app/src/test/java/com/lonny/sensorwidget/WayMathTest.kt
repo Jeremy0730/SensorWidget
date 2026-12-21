@@ -61,6 +61,60 @@ class WayMathTest {
         assertEquals(0.0, hypot(short.last().x, short.last().y), 1e-6)
     }
 
+    /** Out A(0,0) → B(0,100) → C(80,100), then [until]. */
+    private fun outAndBack(until: List<Pair<Double, Double>>) = dense(listOf(0.0 to 0.0, 0.0 to 100.0, 80.0 to 100.0) + until)
+
+    @Test fun askingLateOnTheWayBackDoesNotLeadToTheTurningPoint() {
+        // Turned round at C, nearly at B again when asking for the way back; the return pass is recorded 5 m aside.
+        val trail = outAndBack(listOf(80.0 to 95.0, 12.0 to 95.0))
+        assertTrue("untrimmed goes to C", WayMath.backtrack(trail).any { it.x > 75 })
+        val r = WayMath.backtrack(WayMath.trimRetrace(trail))
+        assertTrue("route $r", r.all { it.x < 20 })
+        assertEquals(112.0, WayMath.length(r), 5.0)
+        assertEquals(0.0, hypot(r.last().x, r.last().y), 1e-6)
+        // Already past B, on the first leg: only the rest of it is left.
+        val past = WayMath.backtrack(WayMath.trimRetrace(outAndBack(listOf(80.0 to 95.0, 5.0 to 95.0, 5.0 to 40.0))))
+        assertEquals(40.0, WayMath.length(past), 5.0)
+        // The return pass measured 6 % short.
+        val short = WayMath.trimRetrace(outAndBack(listOf(80.0 to 97.0, 14.0 to 97.0)))
+        assertTrue(WayMath.backtrack(short).all { it.x < 25 })
+    }
+
+    @Test fun aLoopBeforeComingBackIsDroppedToo() {
+        // Round a block and back down the first leg, 40 m from the start: home is 40 m, not round the block again.
+        val trail = dense(listOf(0.0 to 0.0, 0.0 to 100.0, 60.0 to 100.0, 60.0 to 70.0, 0.0 to 70.0, 0.0 to 40.0))
+        assertEquals(40.0, WayMath.length(WayMath.backtrack(WayMath.trimRetrace(trail))), 4.0)
+    }
+
+    @Test fun onlyARealRetraceIsTrimmed() {
+        fun kept(vararg c: Pair<Double, Double>) = dense(c.toList()).let { assertEquals(it.size, WayMath.trimRetrace(it).size) }
+        kept(0.0 to 0.0, 0.0 to 100.0)                                                  // straight on
+        kept(0.0 to 0.0, 0.0 to 100.0, 80.0 to 100.0)                                   // at the far end
+        kept(0.0 to 0.0, 0.0 to 100.0, 80.0 to 100.0, 80.0 to 40.0, 0.0 to 40.0)        // round a block, back on the first leg
+        kept(0.0 to 0.0, 0.0 to 100.0, 60.0 to 100.0, 60.0 to 50.0, -40.0 to 50.0)      // crossing the first leg
+        kept(0.0 to 0.0, 0.0 to 100.0, 60.0 to 100.0, 60.0 to 50.0, -4.0 to 50.0)       // just at the crossing
+        kept(0.0 to 0.0, 0.0 to 100.0, 60.0 to 100.0, 60.0 to 20.0, 0.0 to 20.0, 0.0 to 70.0) // a second lap, same way round
+        kept(0.0 to 0.0, 0.0 to 60.0, 16.0 to 60.0, 16.0 to 5.0)                        // the next car-park aisle, 16 m over
+        // Same spot, other floor: not the same place.
+        val up = dense(listOf(0.0 to 0.0, 0.0 to 50.0)); val down = dense(listOf(0.0 to 50.0, 0.0 to 5.0), floor = 1, t0 = 100)
+        assertEquals((up + down).size, WayMath.trimRetrace(up + down).size)
+    }
+
+    @Test fun driftingPassesOfOneCorridorAreRecognised() {
+        // No GPS: 250 m on, the way back is recorded 16 m beside the way out.
+        val trail = dense(listOf(0.0 to 0.0, 0.0 to 250.0, 16.0 to 250.0, 16.0 to 130.0))
+        assertEquals(trail.size, WayMath.trimRetrace(trail).size) // with GPS that is another street
+        assertEquals(130.0, WayMath.length(WayMath.backtrack(WayMath.trimRetrace(trail, WayMath.PDR_DRIFT))), 6.0)
+        // Hours later the heading has drifted anywhere: nothing is concluded from it.
+        val late = trail.mapIndexed { i, p -> if (i > 260) p.copy(t = p.t + 2 * 3_600_000L) else p }
+        assertEquals(late.size, WayMath.trimRetrace(late, WayMath.PDR_DRIFT).size)
+        // The next aisle over, or crossing the old way, still is not a retrace.
+        for (c in listOf(
+            listOf(0.0 to 0.0, 0.0 to 60.0, 16.0 to 60.0, 16.0 to 5.0),
+            listOf(0.0 to 0.0, 0.0 to 100.0, 60.0 to 100.0, 60.0 to 50.0, -4.0 to 50.0),
+        )) dense(c).let { assertEquals(it.size, WayMath.trimRetrace(it, WayMath.PDR_DRIFT).size) }
+    }
+
     @Test fun simplifyKeepsCorners() {
         val pts = dense(listOf(0.0 to 0.0, 0.0 to 20.0, 20.0 to 20.0)).map { RPt(it.x + if (it.t % 2 == 0L) 0.3 else -0.3, it.y, 0) }
         val s = WayMath.simplify(pts, 1.0)
