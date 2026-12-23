@@ -18,7 +18,7 @@ import kotlin.math.sqrt
  *
  * Convention as [android.hardware.SensorManager.getRotationMatrixFromVector]: device → world (x east, y north, z up).
  */
-class GyroAttitude(private val tiltGain: Double = 1.0) {
+class GyroAttitude(private val tiltGain: Double = 1.0, private val bridgeTurn: Boolean = true) {
     private var qw = 1.0; private var qx = 0.0; private var qy = 0.0; private var qz = 0.0
     /**
      * Recent reference attitudes (w, x, y, z) by sensor time. Phones deliver sensors in batches (a Galaxy S23 sends
@@ -33,9 +33,19 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
     private var gapEnd = 0L
     private var lastNs = 0L
     private var lastGx = 0.0; private var lastGy = 0.0; private var lastGz = 0.0
+    /** Rotation integrated since the end of a gap that is still to be bridged, and its history (t, w, x, y, z). */
+    private var pw = 1.0; private var px = 0.0; private var py = 0.0; private var pz = 0.0
+    private val ps = Array(SNAPS) { DoubleArray(5) }; private var pn = 0
+    private fun snap(t: Long) { if (pn < SNAPS) { ps[pn][0] = t.toDouble(); ps[pn][1] = pw; ps[pn][2] = px; ps[pn][3] = py; ps[pn][4] = pz; pn++ } }
     var ready = false; private set
     /** Gaps bridged so far, and the last one: its length (s) and how far the phone turned during it (deg). */
     var gaps = 0; private set
+    /** Gaps seen so far, bridged or not, and when the last one started and ended (sensor time). */
+    var gapsSeen = 0; private set
+    var lastGapFromNs = 0L; private set
+    var lastGapToNs = 0L; private set
+    /** True until the turn across the last gap has been bridged or given up. */
+    val bridging get() = pending
     var lastGapS = 0.0; private set
     var lastGapDeg = 0.0; private set
 
@@ -50,7 +60,7 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
         val i = (rs + rn) % REFS
         rt[i] = tNs; rq[i][0] = w; rq[i][1] = x; rq[i][2] = y; rq[i][3] = z
         if (rn < REFS) rn++ else rs = (rs + 1) % REFS
-        if (pending && (tNs == 0L || tNs >= lastNs - ALIGN_NS)) bridge()
+        if (pending && (tNs == 0L || tNs >= gapEnd - ALIGN_NS)) bridge()
     }
 
     /** The reference at sensor time [t]: the latest one not after it (or the oldest kept, if all are later). */
@@ -70,6 +80,16 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
         return rq[best]
     }
 
+    private fun refIndexNear(t: Long): Int {
+        var best = rs; var bestD = Long.MAX_VALUE
+        for (k in rn - 1 downTo 0) {
+            val i = (rs + k) % REFS
+            val d = abs(rt[i] - t)
+            if (d < bestD) { bestD = d; best = i } else if (rt[i] < t) break
+        }
+        return best
+    }
+
     private fun newestRefT() = if (rn == 0) Long.MIN_VALUE else rt[(rs + rn - 1) % REFS]
 
     /**
@@ -79,7 +99,8 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
      * the gap to the gyro's current time.
      */
     private fun bridge() {
-        val to = refNear(lastNs)
+        val ti = refIndexNear(gapEnd)
+        val to = rq[ti]
         // d = conj(gapRef) ⊗ to: the phone's rotation in its own frame across the gap.
         val aw = gapRef[0]; val ax = -gapRef[1]; val ay = -gapRef[2]; val az = -gapRef[3]
         val bw = to[0]; val bx = to[1]; val by = to[2]; val bz = to[3]
@@ -87,10 +108,25 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
         val dx = aw * bx + ax * bw + ay * bz - az * by
         val dy = aw * by - ax * bz + ay * bw + az * bx
         val dz = aw * bz + ax * by - ay * bx + az * bw
-        mulRight(dw, dx, dy, dz)
+        // The gyro has gone on since the gap: q = before ⊗ p (p: integrated since). The reference covers the turn up to
+        // its own time tr, by which the gyro had integrated p_tr of it, so
+        // q' = before ⊗ d ⊗ (p_tr⁻¹ ⊗ p) = q ⊗ p⁻¹ ⊗ d ⊗ p_tr⁻¹ ⊗ p.
+        if (bridgeTurn) {
+            var k = pn - 1
+            while (k > 0 && ps[k][0] > rt[ti].toDouble()) k--
+            val a = ps[k]
+            val c1 = qmul(pw, -px, -py, -pz, dw, dx, dy, dz)
+            val c2 = qmul(c1[0], c1[1], c1[2], c1[3], a[1], -a[2], -a[3], -a[4])
+            val c3 = qmul(c2[0], c2[1], c2[2], c2[3], pw, px, py, pz)
+            mulRight(c3[0], c3[1], c3[2], c3[3])
+        }
         lastGapDeg = Math.toDegrees(2 * acos(abs(dw).coerceAtMost(1.0)))
         gaps++; pending = false
     }
+
+    private fun qmul(aw: Double, ax: Double, ay: Double, az: Double, bw: Double, bx: Double, by: Double, bz: Double) = doubleArrayOf(
+        aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw)
 
     /** q ← q ⊗ (bw, bx, by, bz), normalised. */
     private fun mulRight(bw: Double, bx: Double, by: Double, bz: Double) {
@@ -118,29 +154,36 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
             } else {
                 // A gap (judged by the gyro's own clock only: references running ahead in a batch are not one).
                 pending = true; gapEnd = tNs; lastGapS = dtNs / 1e9
+                gapsSeen++; lastGapFromNs = prev; lastGapToNs = tNs
                 refAt(prev).copyInto(gapRef)
+                pw = 1.0; px = 0.0; py = 0.0; pz = 0.0; pn = 0; snap(tNs)
             }
         }
         lastGx = gx; lastGy = gy; lastGz = gz
         if (pending) {
-            if (newestRefT() >= tNs - ALIGN_NS) bridge()
-            else { if (tNs - gapEnd > GIVE_UP_NS) pending = false; return } // no reference: carry on without the turn
-            return
+            // Bridge as soon as there is a reference from the end of the gap. Meanwhile the gyro is integrated as
+            // usual: dropping it while waiting lost a 90° turn of a phone picked up right after a gap (recorded).
+            if (newestRefT() >= gapEnd - ALIGN_NS) bridge()
+            else if (tNs - gapEnd > GIVE_UP_NS) pending = false // no reference: carry on without the turn
+            if (dtNs >= BRIDGE_NS) return // the gap itself is not integrated
         }
         // Tilt correction: turn our up towards the reference up. A world-fixed vector seen from the device changes as
         // du/dt = u × ω, so a rate of ω = k·(ref × u) moves u towards ref (and has no component about up: no turning).
         val r = refAt(tNs)
+        // No reference from after the gap yet: the latest one is from before it, and would pull "up" the wrong way.
+        val gain = if (pending) 0.0 else tiltGain
         val rw = r[0]; val rx = r[1]; val ry = r[2]; val rz = r[3]
         val r0 = 2 * rx * rz - 2 * ry * rw; val r1 = 2 * ry * rz + 2 * rx * rw; val r2 = 1 - 2 * rx * rx - 2 * ry * ry
         val ux = 2 * qx * qz - 2 * qy * qw; val uy = 2 * qy * qz + 2 * qx * qw; val uz = 1 - 2 * qx * qx - 2 * qy * qy
         val ex = r1 * uz - r2 * uy; val ey = r2 * ux - r0 * uz; val ez = r0 * uy - r1 * ux
-        val wx = gx + tiltGain * ex; val wy = gy + tiltGain * ey; val wz = gz + tiltGain * ez
+        val wx = gx + gain * ex; val wy = gy + gain * ey; val wz = gz + gain * ez
         val n = sqrt(wx * wx + wy * wy + wz * wz)
         if (n < 1e-12) return
         val dt = dtNs / 1e9
         val half = n * dt / 2; val s = sin(half) / n; val c = cos(half)
         // q ⊗ (c, ω·s)  (body-frame rates)
         mulRight(c, wx * s, wy * s, wz * s)
+        if (pending) { val (nw, nx, ny, nz) = qmul(pw, px, py, pz, c, wx * s, wy * s, wz * s); pw = nw; px = nx; py = ny; pz = nz; snap(tNs) }
     }
 
     /** Row-major 3×3 device → world rotation matrix. */
@@ -162,6 +205,8 @@ class GyroAttitude(private val tiltGain: Double = 1.0) {
         const val GIVE_UP_NS = 2_000_000_000L
         /** ~10 s of references at 50 Hz: enough to find the one from before a long gap. */
         const val REFS = 512
+        /** Gyro samples kept while waiting to bridge: more than [GIVE_UP_NS] at up to 200 Hz. */
+        const val SNAPS = 512
     }
 }
 
