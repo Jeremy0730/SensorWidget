@@ -172,6 +172,36 @@ class WayHeadingTest {
     }
 
     @Test
+    fun turnsWhileWaitingForTheReferenceAreKept() {
+        // A 6 s gap (the walker turns 60°), then the gyro is back and the phone turns another 45° in 1.5 s (picked up).
+        // With the reference (late, in a batch) both turns must be there: the wait used to drop the gyro. Without
+        // one for over 2 s, the gyro's 45° at least.
+        for (refComes in listOf(true, false)) {
+            val att = GyroAttitude(); val m = FloatArray(9)
+            fun refOf(h: Double) = quat(mul(rz(rad(25.0)), rz(-rad(h))))
+            var t = 0L; val dt = 20_000_000L; var h = 0.0
+            repeat(100) { t += dt; att.reference(refOf(h), t); att.gyro(t, 0.0, 0.0, 0.0) }
+            att.matrix(m); val before = bearingOf(m[1].toDouble(), m[4].toDouble())
+            t += 6_000_000_000L; h += 60.0
+            val back = t
+            att.gyro(t, 0.0, 0.0, 0.0)
+            assertTrue(att.bridging); assertEquals(1, att.gapsSeen); assertEquals(back, att.lastGapToNs)
+            val w = rad(30.0) // clockwise seen from above: −z
+            repeat(75) { t += dt; h += 30.0 * dt / 1e9; att.gyro(t, 0.0, 0.0, -w) }
+            if (refComes) {
+                // The reference for the end of the gap, and then for now, arrive late (a batch).
+                var k = back; var hh = 60.0
+                while (k <= t) { att.reference(refOf(hh), k); k += dt; hh += 30.0 * dt / 1e9 }
+            } else repeat(30) { t += dt; att.gyro(t, 0.0, 0.0, 0.0) } // the reference only after giving up (2 s)
+            repeat(50) { t += dt; att.reference(refOf(h), t); att.gyro(t, 0.0, 0.0, 0.0) }
+            att.matrix(m); val after = bearingOf(m[1].toDouble(), m[4].toDouble())
+            // Without the reference only the gyro's 45° are known; with it, the 60° of the gap as well.
+            assertEquals("refComes=$refComes", if (refComes) 105.0 else 45.0, WayMath.angleDiff(before, after), 2.0)
+            assertTrue(!att.bridging)
+        }
+    }
+
+    @Test
     fun headingWatchCatchesOnlyALargeSteadyError() {
         val sec = 1_000_000_000L
         // 120° off, read once a second with ±8° noise: caught after ~6 s, once.

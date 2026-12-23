@@ -29,6 +29,60 @@ enum class Turn { STRAIGHT, SLIGHT_LEFT, LEFT, SHARP_LEFT, SLIGHT_RIGHT, RIGHT, 
 /** What to do at a route vertex. [floorDelta] != 0 means change floor there instead of turning. */
 data class Instr(val at: Int, val turn: Turn, val floorDelta: Int = 0, val via: FloorVia = FloorVia.WALK)
 
+/**
+ * The app was frozen by the system (seen on ColorOS: 130 s without a single sensor event or fix while another app was
+ * in front). The hardware step counter kept counting; what it counted beyond our own steps was walked unseen (pure).
+ */
+object WayFreeze {
+    /** A step-counter reading at sensor time [t]: its [count], and how many steps we had counted by then. */
+    data class Count(val t: Long, val count: Float, val ours: Int)
+
+    /** Steps walked unseen since [fromNs] (the start of the freeze), from [counts] in time order; 0 if unknown. */
+    fun missed(counts: List<Count>, fromNs: Long): Int {
+        val base = counts.lastOrNull { it.t <= fromNs } ?: return 0
+        val last = counts.last()
+        if (last === base) return 0
+        // The counter restarts at a reboot (not during a session, but be safe).
+        if (last.count < base.count) return 0
+        return ((last.count - base.count).toInt() - (last.ours - base.ours)).coerceIn(0, 5000)
+    }
+}
+
+/**
+ * After a gap in the gyro the turn made meanwhile is taken from the system rotation vector, which a phone may restart
+ * with a new heading after pausing the app (recorded on ColorOS: 65° and 90° off after two gaps, then for half an hour).
+ * So a few clean compass readings afterwards say how far the heading really moved (pure, unit-tested).
+ */
+class GapCheck(private val need: Int = 5, private val spacingNs: Long = 900_000_000L, private val giveUpNs: Long = 60_000_000_000L) {
+    private val seen = ArrayList<Double>()
+    private var since = 0L; private var lastNs = 0L
+    val active get() = since != 0L
+
+    /** A gap ended at [tNs]; readings count from [delayNs] later (once the turn across the gap has been bridged). */
+    fun start(tNs: Long, delayNs: Long = 0L) { since = tNs + delayNs; lastNs = 0L; seen.clear() }
+    fun stop() { since = 0L; seen.clear() }
+
+    /**
+     * A clean compass reading at [tNs]: [diffDeg] is how far the heading should turn to agree with it. Returns the
+     * correction once [need] readings are in (their median, 0 if within [okDeg]), else null; gives up after a minute.
+     */
+    fun offer(tNs: Long, diffDeg: Double, okDeg: Double = 20.0): Double? {
+        if (!active || tNs < since) return null
+        if (tNs - since > giveUpNs) { stop(); return null }
+        if (lastNs != 0L && tNs - lastNs < spacingNs) return null
+        lastNs = tNs; seen += diffDeg
+        if (seen.size < need) return null
+        // Median around their circular mean, so readings near ±180° do not average to 0.
+        val m = Math.toDegrees(atan2(seen.sumOf { sin(Math.toRadians(it)) }, seen.sumOf { cos(Math.toRadians(it)) }))
+        val med = m + seen.map { WayMath.angleDiff(m, it) }.sorted()[seen.size / 2]
+        val spread = seen.count { abs(WayMath.angleDiff(med, it)) > 25 }
+        // A disturbed compass: wait for cleaner readings (until giving up).
+        if (spread > need / 2) { seen.clear(); return null }
+        stop()
+        return if (abs(med) < okDeg) 0.0 else WayMath.angleDiff(0.0, med)
+    }
+}
+
 object WayMath {
     /** Drift between two passes of one street is allowed for up to this (parallel streets are farther apart). */
     private const val MAX_DRIFT_M = 17.0

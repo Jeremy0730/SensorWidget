@@ -209,6 +209,10 @@ class WayService : Service(), SensorEventListener {
         /** An automatic recording may run all day: this long without a step GPS and raw logging pause, then all sensors. */
         private const val REST_MS = 5 * 60_000L
         private const val SLEEP_MS = 60 * 60_000L
+        /** A gap in the gyro this long is the app being frozen by the system, not sensor batching (at most ~6 s seen). */
+        private const val FREEZE_S = 20.0
+        /** After a gap this long the heading is checked against the compass ([GapCheck]). */
+        private const val GAP_CHECK_S = 2.0
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -237,6 +241,10 @@ class WayService : Service(), SensorEventListener {
     private var resting = false
     private var asleep = false
     private var uiShown = false
+    // Frozen by the system: recent hardware step counts, to add what was walked meanwhile.
+    private val counts = ArrayDeque<WayFreeze.Count>()
+    private var freezes = 0
+    private val gapCheck = GapCheck()
     /** Last point known to be right in the recorded frame (start, return start, confirmed landmark). */
     private var anchorX = 0.0; private var anchorY = 0.0; private var anchorFloor = 0
     private val announcedMarks = HashSet<Int>()
@@ -268,7 +276,7 @@ class WayService : Service(), SensorEventListener {
     private val magWatch = HeadingWatch(minDeg = 45.0, spanNs = 10_000_000_000L, maxSpread = 25.0, minCount = 8)
     private var gpsAgreeAt = 0L
     private var lastMagWatch = 0L
-    private var attGaps = 0
+    private var attGaps = 0; private var attGapsSeen = 0
     /**
      * Attitude: our own, integrated from the raw gyroscope ([GyroAttitude]); the system rotation vector only supplies
      * the tilt. Without a gyroscope, the system rotation vector is used as it is.
@@ -479,6 +487,7 @@ class WayService : Service(), SensorEventListener {
         sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         useGyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) } == true
         if (stepsPermitted(this)) sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        if (stepsPermitted(this)) sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         // Height: barometer if the phone has one; otherwise lifts are detected from vertical acceleration.
         sm.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let { hasBaro = sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         locator = Locator(this, 1000) { onGps(it) }.also { it.start() }
@@ -515,7 +524,7 @@ class WayService : Service(), SensorEventListener {
             sm.unregisterListener(sleepSteps)
             sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)?.let { sm.cancelTriggerSensor(motion, it) }
             // The attitude's frame is a new one, as after a restart of the service.
-            att = GyroAttitude(); attGaps = 0; walkDir = WalkDirection(); hasRot = false; lastRotNs = 0L
+            att = GyroAttitude(); attGaps = 0; attGapsSeen = 0; gapCheck.stop(); walkDir = WalkDirection(); hasRot = false; lastRotNs = 0L
             attHist.clear(); stepDir.clear(); relock.clear(); magWatch.clear(); lastEst = null; bias.reframe()
             lastStepNs = 0L; lastSysStepNs = 0L; stillSince = 0L; reframe = true; gpsAlign = null
             altSmooth = Double.NaN; floorAlt = Double.NaN; altChangeSince = 0L; liftActive = false; liftLastNs = 0L; preBuf.clear()
@@ -576,6 +585,10 @@ class WayService : Service(), SensorEventListener {
             Sensor.TYPE_MAGNETIC_FIELD -> onMag(e)
             Sensor.TYPE_LINEAR_ACCELERATION -> onLinear(e)
             Sensor.TYPE_STEP_DETECTOR -> onStep(e.timestamp)
+            Sensor.TYPE_STEP_COUNTER -> {
+                counts.addLast(WayFreeze.Count(e.timestamp, e.values[0], steps)); while (counts.size > 600) counts.removeFirst()
+                log?.line("SC", e.timestamp, e.values[0], steps)
+            }
             Sensor.TYPE_PRESSURE -> onPressure(e)
             Sensor.TYPE_GYROSCOPE -> {
                 gyroMag = sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble())
@@ -592,9 +605,61 @@ class WayService : Service(), SensorEventListener {
 
     /** The attitude just bridged a gap in the gyro data with the system rotation vector. */
     private fun logGap() {
+        if (att.gapsSeen != attGapsSeen) {
+            // Seen when the gyro comes back, whether or not the turn across it can be bridged.
+            attGapsSeen = att.gapsSeen
+            if (!asleep && mode != WayMode.IDLE) {
+                if (att.lastGapS >= GAP_CHECK_S) {
+                    // The gyro's own frame may have moved: north before and after cannot be compared.
+                    bias.reframe()
+                    // After the bridge (or giving up on it, 2 s): then the compass says what the gap got wrong.
+                    if (absolute) gapCheck.start(att.lastGapToNs, 3_000_000_000L)
+                }
+                if (att.lastGapS >= FREEZE_S) onFreeze(att.lastGapFromNs, att.lastGapS)
+            }
+        }
         if (att.gaps == attGaps) return
         attGaps = att.gaps
         log?.line("GAP", SystemClock.elapsedRealtimeNanos(), att.lastGapS, att.lastGapDeg)
+    }
+
+    /**
+     * The app did not run for [gapS] seconds. The turns made meanwhile are unknown: the heading is checked against
+     * the compass ([GapCheck], started by the caller), or, without a trusted compass, left open for GPS to set. The steps are taken from the hardware step counter once it has caught up, along the last walking direction,
+     * with an uncertainty to match, and the trail recorded since is moved along with them.
+     */
+    private fun onFreeze(fromNs: Long, gapS: Double) {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val bearing = lastWalkBearing
+        val trailFrom = trail.size; val backFrom = back.size; val wallFrom = System.currentTimeMillis()
+        freezes++
+        log?.line("FREEZE", nowNs, gapS, bearing, if (absolute) 1 else 0)
+        // Less sure of the heading, so compass and GPS observations can move it (a lot, without a trusted compass).
+        ekf.setBias(ekf.biasDeg, maxOf(ekf.biasSigmaDeg, if (absolute) 30.0 else 60.0))
+        magWatch.clear(); relock.clear(); gpsAlign = null; recentBearings.clear(); lastWalkBearing = Double.NaN
+        matcher?.resetHeading()
+        scope.launch {
+            delay(10_000)
+            val missed = WayFreeze.missed(counts.toList(), fromNs)
+            log?.line("FREEZE_STEPS", SystemClock.elapsedRealtimeNanos(), missed)
+            if (missed < 10 || bearing.isNaN() || mode == WayMode.IDLE) return@launch
+            val len = missed * WayCalib.typicalStep(k)
+            val bx = ekf.x; val by = ekf.y
+            // The walker may have turned anywhere: as uncertain as half the distance.
+            ekf.step(len, bearing - ekf.biasDeg, posNoise = 0.5 * len * ekf.scale, biasNoiseDeg = 0.0, scaleNoise = 0.0)
+            val dx = ekf.x - bx; val dy = ekf.y - by
+            for (i in trailFrom until trail.size) trail[i] = trail[i].copy(x = trail[i].x + dx, y = trail[i].y + dy)
+            for (i in backFrom until back.size) back[i] = back[i].copy(x = back[i].x + dx, y = back[i].y + dy)
+            x = ekf.x; y = ekf.y; steps += missed; distance += len * ekf.scale
+            for (i in marks.indices) if (marks[i].t >= wallFrom) marks[i] = marks[i].copy(x = marks[i].x + dx, y = marks[i].y + dy)
+            // The unseen walk, as a straight piece of the trail where the freeze was.
+            if (mode == WayMode.RECORDING && trailFrom in 1..trail.size) {
+                trail.add(trailFrom, WPt(trail[trailFrom - 1].x + dx, trail[trailFrom - 1].y + dy, floor, wallFrom))
+                if (trailGood >= trailFrom) trailGood++
+            }
+            trailSnapshot = trail.toList(); backSnapshot = back.toList()
+            save(); publish(true)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
@@ -735,6 +800,10 @@ class WayService : Service(), SensorEventListener {
         val northInGame = WayMath.bearing(wx.toDouble(), wy.toDouble())
         val measured = -northInGame + (declination ?: 0.0)
         compassPhone = gameHeading + measured; compassAt = SystemClock.elapsedRealtime()
+        if (!reframe && absolute) gapCheck.offer(e.timestamp, WayMath.angleDiff(frameOffset + ekf.biasDeg, measured))?.let { d ->
+            log?.line("GAPCHECK", e.timestamp, d)
+            if (d != 0.0) { frameOffset += d; magWatch.clear(); recentBearings.clear(); matcher?.resetHeading(); publish(true) }
+        }
         // How north turns in the gyro's frame over minutes is the gyro's bias. Only while walking: readings from one spot
         // all share its disturbance.
         if (useGyro && viewing && e.timestamp - lastBiasMag > 2_000_000_000L && compassAt - lastStepAt < 2000) {

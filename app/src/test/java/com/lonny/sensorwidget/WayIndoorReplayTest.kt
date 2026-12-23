@@ -3,6 +3,7 @@ package com.lonny.sensorwidget
 import org.junit.Test
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -17,9 +18,9 @@ import kotlin.math.sqrt
  * is the closure error for walks that returned. Skipped when WAYLOGS is not set.
  */
 class WayIndoorReplayTest {
-    private class Step(val t: Long, val len: Double, val head: Double, val grip: Double, val turn: Double)
+    private class Step(val t: Long, val len: Double, val head: Double, val grip: Double, val turn: Double, val est: Double = Double.NaN, val q: Double = 0.0, val lin: Double = 0.0)
     private class Mag(val t: Long, val measured: Double)
-    private class Variant(val name: String, val noise: Double, val mag: Double?, val grid: Double?, val grip: Boolean = true)
+    private class Variant(val name: String, val noise: Double, val mag: Double?, val grid: Double?, val grip: Boolean = true, val freeze: Boolean = false, val gapCheck: Boolean = false)
 
     @Test fun replay() {
         val files = System.getenv("WAYLOGS")?.split(',') ?: return
@@ -27,6 +28,7 @@ class WayIndoorReplayTest {
             Variant("raw", 0.0, null, null),
             Variant("raw, no grip", 0.0, null, null, grip = false),
             Variant("now: mag15 grid4 noise.8", 0.8, 15.0, 4.0),
+            Variant("now + compass check after gaps", 0.8, 15.0, 4.0, gapCheck = true),
             Variant("mag15 noise.8", 0.8, 15.0, null),
             Variant("grid4 noise.8", 0.8, null, 4.0),
             Variant("mag15 noise.1", 0.1, 15.0, null),
@@ -45,10 +47,10 @@ class WayIndoorReplayTest {
     private fun one(file: File, variants: List<Variant>, learn: String) {
         val rows = file.readLines().map { it.split(',') }
         val steps = ArrayList<Step>(); val mags = ArrayList<Mag>()
-        val att = GyroAttitude(); val dir = WalkDirection(); val grip = GripAngle(); val axis = WalkAxis(110)
+        val att = GyroAttitude(bridgeTurn = System.getenv("WAYNOBRIDGE") == null); val dir = WalkDirection(); val grip = GripAngle(); val axis = WalkAxis(110)
         val attHist = AttitudeHistory(); val stepDir = StepDirection(); val relock = GripRelock()
         val bias = GyroBias().apply { if (learn == "warm" || learn == "carry") learned?.let { load(it) } }; val biasLog = ArrayList<String>(); val t00 = rows.first()[1].toLong()
-        var tickT = 0L; var lastW = 0L; var restFrom = 0L; val rest = DoubleArray(4); val rests = ArrayList<String>()
+        var upN = 0; val allMags = ArrayList<Mag>(); var lastMagT = 0L;         var gapsSeen = 0; val frozen = ArrayList<Long>(); var tickT = 0L; var lastW = 0L; var restFrom = 0L; val rest = DoubleArray(4); val rests = ArrayList<String>()
         val hist = MotionHistory(4000); val m = FloatArray(9)
         var viewing = false; var have = false; var last = -1L; var lastMag = 0L
         fun stepAt(t: Long, len: Double, system: Boolean) {
@@ -64,7 +66,7 @@ class WayIndoorReplayTest {
                 if (viewing) relock.clear()
                 else if (est != null && est.quality >= GripRelock.MIN_QUALITY)
                     relock.offer(t, WayMath.angleDiff(hm + grip.value, est.bearing))?.let { grip.set(grip.value + it) }
-                steps += Step(t, len, hm, grip.value, turn)
+                steps += Step(t, len, hm, grip.value, turn, est?.bearing ?: Double.NaN, est?.quality ?: 0.0, est?.linearity ?: 0.0)
             }
         }
         // Walks recorded before the app had its own step detector: fill in what the system one missed, as the app does now.
@@ -76,6 +78,13 @@ class WayIndoorReplayTest {
             "Q" -> {
                 val q = floatArrayOf(r[3].toFloat(), r[4].toFloat(), r[5].toFloat(), r[6].toFloat())
                 att.reference(q, r[2].toLong())
+                if (System.getenv("WAYUP") != null && frozen.isNotEmpty() && r[2].toLong() - frozen.last() in -2_000_000_000L..8_000_000_000L && ++upN % 10 == 0) {
+                    val (x, y, z, w) = q.map { it.toDouble() }
+                    val ru = doubleArrayOf(2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y))
+                    val om = FloatArray(9); att.matrix(om)
+                    val dot = ru[0] * om[6] + ru[1] * om[7] + ru[2] * om[8]
+                    println("      up %+.1f s after gap: ref vs ours %.0f°, ref up %.2f %.2f %.2f, q %.3f %.3f %.3f %.3f".format((r[2].toLong() - frozen.last()) / 1e9, Math.toDegrees(acos(dot.coerceIn(-1.0, 1.0))), ru[0], ru[1], ru[2], x, y, z, w))
+                }
                 if (have && ++qn % 25 == 0) attHist.at(r[2].toLong())?.let { o ->
                     // Yaw of the system's attitude relative to ours, from the best-conditioned pair of axes.
                     val (x, y, z, w) = q.map { it.toDouble() }
@@ -89,6 +98,7 @@ class WayIndoorReplayTest {
                 lastW = t; if (restFrom != 0L) { for (i in 0..2) rest[i] += r[3 + i].toDouble(); rest[3] += 1.0 }
                 val b = DoubleArray(3) { Math.toRadians(bias.applied[it]) }
                 att.gyro(t, r[3].toDouble() - b[0], r[4].toDouble() - b[1], r[5].toDouble() - b[2])
+                if (att.gapsSeen != gapsSeen) { gapsSeen = att.gapsSeen; if (att.lastGapS >= 2) frozen += att.lastGapToNs }
                 if (att.ready) {
                     att.matrix(m); have = true; attHist.add(t, m)
                     if (tickT != 0L) bias.tick((t - tickT) / 1e9, m[6].toDouble(), m[7].toDouble(), m[8].toDouble()); tickT = t
@@ -126,7 +136,14 @@ class WayIndoorReplayTest {
                 }
                 axis.add(wx, wy); stepDir.add(r[2].toLong(), wx, wy, q[6] * lx + q[7] * ly + q[8] * lz)
             }
-            "MAG" -> if (have && viewing && (r[6] == "1" || r[6] == "true") && r[2].toLong() - lastMag > 2_000_000_000L) attHist.at(r[2].toLong())?.let { q ->
+            "MAG" -> if (have && (r[6] == "1" || r[6] == "true") && attHist.at(r[2].toLong()) != null && run {
+                val q = attHist.at(r[2].toLong())!!; val x = r[3].toDouble(); val y = r[4].toDouble(); val z = r[5].toDouble()
+                allMags += Mag(r[2].toLong(), -WayMath.bearing(q[0] * x + q[1] * y + q[2] * z, q[3] * x + q[4] * y + q[5] * z)); false }) {} else if (have && System.getenv("WAYMAGT") != null && (r[6] == "1" || r[6] == "true") && r[2].toLong() - lastMagT > 2_000_000_000L) attHist.at(r[2].toLong())?.let { q ->
+                lastMagT = r[2].toLong(); val x = r[3].toDouble(); val y = r[4].toDouble(); val z = r[5].toDouble()
+                val sec = (lastMagT - t00) / 1e9
+                if (sec in System.getenv("WAYMAGT")!!.split("-").let { it[0].toDouble()..it[1].toDouble() })
+                    println("    mag %.0f s: north-in-gyro %.0f  view %s  gyro gaps %d".format(sec, -WayMath.bearing(q[0] * x + q[1] * y + q[2] * z, q[3] * x + q[4] * y + q[5] * z), viewing, att.gaps))
+            } else if (have && viewing && (r[6] == "1" || r[6] == "true") && r[2].toLong() - lastMag > 2_000_000_000L) attHist.at(r[2].toLong())?.let { q ->
                 lastMag = r[2].toLong()
                 val x = r[3].toDouble(); val y = r[4].toDouble(); val z = r[5].toDouble()
                 if (learn != "none") bias.north(lastMag, -WayMath.bearing(q[0] * x + q[1] * y + q[2] * z, q[3] * x + q[4] * y + q[5] * z))
@@ -172,18 +189,45 @@ class WayIndoorReplayTest {
                 }
             }
             println("  heading error/compass: " + line.joinToString(" "))
+            // How good the direction from acceleration alone is, per 3 min: median error, share within 45°, share
+            // reversed (axis right, sign wrong), for steps with a clear estimate; and the same for ours.
+            val accLine = ArrayList<String>()
+            for (w in 0..60) {
+                val a = t0 + w * 180_000_000_000L; val b = a + 180_000_000_000L
+                val e = ArrayList<Double>(); val o = ArrayList<Double>()
+                for (s in steps) if (s.t in a until b && abs(s.turn) < 10) {
+                    val p = truth.lastOrNull { it.first <= s.t - 4_000_000_000L } ?: continue; val q = truth.firstOrNull { it.first >= s.t + 4_000_000_000L } ?: continue
+                    if (q.first - p.first >= 12_000_000_000L || hypot(q.second - p.second, q.third - p.third) <= 6) continue
+                    val c = WayMath.bearing(q.second - p.second, q.third - p.third)
+                    o += abs(WayMath.angleDiff(s.head + s.grip + f0, c))
+                    if (!s.est.isNaN() && s.q >= (System.getenv("WAYQ")?.toDouble() ?: 0.4)) e += abs(WayMath.angleDiff(s.est + f0, c))
+                }
+                if (o.size >= 20) accLine += "${w * 3}min:" + (if (e.size < 5) "-" else "%.0f°/%.0f%%/%.0f%%(%d)".format(e.sorted()[e.size / 2], 100.0 * e.count { it < 45 } / e.size, 100.0 * e.count { it > 135 } / e.size, e.size)) +
+                    " ours %.0f°/%.0f%%".format(o.sorted()[o.size / 2], 100.0 * o.count { it < 45 } / o.size)
+            }
+            println("  accel-only direction (median, <45°, reversed) vs ours: " + accLine.joinToString("  "))
             println("  system attitude yaw vs ours / GNSS-to-step length: " + extra.joinToString(" "))
         }
         for (v in variants) {
             val ekf = PdrEkf(); val grid = GridHeading(); val recent = ArrayDeque<Double>()
             val frame = mags.firstOrNull()?.measured ?: 0.0; var mi = 0 // the app turns what came before into this frame too
             val path = ArrayList<Triple<Long, Double, Double>>(); var lo = 0.0; var hi = 0.0
+            var frame2 = frame; var fi = 0; var pending = false; val check = GapCheck(); var ai = 0
+            val vh = ArrayList<Pair<Long, Double>>()
             for (s in steps) {
+                // As the app does after being frozen: the next compass reading sets the heading.
+                while (v.freeze && fi < frozen.size && frozen[fi] <= s.t) { fi++; pending = true }
+                while (v.gapCheck && fi < frozen.size && frozen[fi] <= s.t) check.start(frozen[fi++], 3_000_000_000L)
+                while (v.gapCheck && ai < allMags.size && allMags[ai].t <= s.t) {
+                    val z = allMags[ai++]
+                    check.offer(z.t, WayMath.angleDiff(frame2 + ekf.biasDeg, z.measured).also { if (check.active && System.getenv("WAYGC") != null) println("      gc %.0f s %+.0f".format((z.t - steps.first().t) / 1e9, it)) })?.let { d -> if (true) { println("    gap check at %.0f s: %+.0f".format((z.t - steps.first().t) / 1e9, d)); frame2 += d } }
+                }
                 while (mi < mags.size && mags[mi].t <= s.t) {
                     val z = mags[mi++].measured
-                    if (v.mag != null && ekf.biasSigmaDeg > (if (v.noise < 0.5) 0.0 else 3.0)) ekf.heading(WayMath.angleDiff(frame + ekf.biasDeg, z), v.mag)
+                    if (pending) { println("    freeze: frame %.0f -> %.0f at %.0f s".format(frame2, z - ekf.biasDeg, (mags[mi - 1].t - steps.first().t) / 1e9)); frame2 = z - ekf.biasDeg; pending = false; continue }
+                    if (v.mag != null && ekf.biasSigmaDeg > (if (v.noise < 0.5) 0.0 else 3.0)) ekf.heading(WayMath.angleDiff(frame2 + ekf.biasDeg, z), v.mag)
                 }
-                val raw = s.head + (if (v.grip) s.grip else 0.0) + frame
+                val raw = s.head + (if (v.grip) s.grip else 0.0) + frame2
                 ekf.step(s.len, raw, biasNoiseDeg = v.noise)
                 val b = raw + ekf.biasDeg
                 recent.addLast(b); while (recent.size > 6) recent.removeFirst()
@@ -191,8 +235,15 @@ class WayIndoorReplayTest {
                     grid.add(b, s.len); grid.snap(b)?.let { ekf.heading(it, v.grid) }
                 }
                 lo = minOf(lo, ekf.biasDeg); hi = maxOf(hi, ekf.biasDeg)
+                if (v.gapCheck || v.name.startsWith("now:")) { vh += Pair(s.t, raw + ekf.biasDeg) }
                 path += Triple(s.t, ekf.x, ekf.y)
             }
+            if (vh.isNotEmpty() && truth.size > 100) println("    heading error ${v.name}: " + (0..16).mapNotNull { w ->
+                val a0 = steps.first().t + w * 180_000_000_000L
+                val e = vh.filter { it.first in a0 until a0 + 180_000_000_000L }.mapNotNull { (t, h) ->
+                    val p = truth.lastOrNull { it.first <= t - 4_000_000_000L } ?: return@mapNotNull null; val q = truth.firstOrNull { it.first >= t + 4_000_000_000L } ?: return@mapNotNull null
+                    if (q.first - p.first < 12_000_000_000L && hypot(q.second - p.second, q.third - p.third) > 6) WayMath.angleDiff(WayMath.bearing(q.second - p.second, q.third - p.third), h) else null }
+                if (e.size < 8) null else "${w * 3}:%+.0f".format(e.sorted()[e.size / 2]) }.joinToString(" "))
             println("  %-26s start-end %4.0f m (truth there: ${truthEnd(truth, steps.last().t)}), bias %4.0f..%3.0f°, 300 m windows: %s".format(v.name, hypot(path.last().second, path.last().third), lo, hi, windows(path, truth)))
         }
     }
