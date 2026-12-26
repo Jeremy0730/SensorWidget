@@ -467,4 +467,11 @@
     <string name="park_need_background">Location must be set to “Allow all the time” to notice parking with the screen off</string>
     <string name="park_need_battery">Battery optimisation must be off, or Android may not let recording start in the background</string>
     <string name="park_fix">Fix</string>
+    <string name="way_root_title">Root Enhanced Mode</string>
+    <string name="way_root_desc">On rooted phones (KernelSU / Magisk), improves indoor backtracking with Wi‑Fi fingerprint anchors, uncapped Wi‑Fi scans, full GNSS tracking, and screen-off IMU keep-alive. Off or without root: unchanged behaviour</string>
+    <string name="way_root_need_root">Root (su) was not detected. The switch stays on so it activates after you grant root</string>
+    <string name="way_root_on">Root enhanced</string>
+    <string name="way_root_wifi">Wi‑Fi anchors %1$d · matches %2$d</string>
+    <string name="way_debug_root">Root enhanced</string>
+    <string name="way_debug_wifi">Wi‑Fi anchors / matches</string>
 </resources>
