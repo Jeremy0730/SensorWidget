@@ -19,8 +19,8 @@ class WayLog(ctx: Context, started: Long, auto: Boolean = false) {
         const val KEEP = 20
         /** Recordings started by parking come every day; they must not push out the ones made on purpose. */
         const val KEEP_AUTO = 5
-        /** Bumped when lines are added or extended: 2 = raw Q/W/MAG/P/GR/V/JP lines, device frame in A. */
-        const val FORMAT = 2
+        /** Bumped when lines are added or extended: 3 = WIFI / WIFIMATCH / ROOT lines for Root Enhanced Mode. */
+        const val FORMAT = 3
     }
 
     private val w: BufferedWriter?

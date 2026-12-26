@@ -1,6 +1,7 @@
 package com.lonny.sensorwidget
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.wifi.SupplicantState
@@ -69,6 +70,7 @@ object SignalReader {
 
     fun phoneGranted(ctx: Context) = ctx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
 
+    @SuppressLint("MissingPermission")
     fun cells(ctx: Context): List<CellSig> {
         if (Build.VERSION.SDK_INT < 28) return emptyList()
         val tm = ctx.getSystemService(TelephonyManager::class.java) ?: return emptyList()

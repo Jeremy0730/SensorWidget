@@ -200,6 +200,11 @@ private fun Numbers(d: WayDebug) {
     row(R.string.way_debug_viewing to (if (d.viewing) yes else no), R.string.way_debug_regrip to (if (d.regripping) yes else no))
     row(R.string.way_debug_absolute to (if (d.absolute) yes else no),
         R.string.way_debug_tilt to tiltOf(d.rot))
+    val s by WayService.state.collectAsState()
+    row(
+        R.string.way_debug_root to (if (s.rootActive) yes else no),
+        R.string.way_debug_wifi to "${s.wifiAnchors} / ${s.wifiMatches}",
+    )
 }
 
 /** World "up" in device axes: (0, 0, 1) flat screen up, (0, 1, 0) upright, (0, -1, 0) top edge down (pocket). */

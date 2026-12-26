@@ -1,0 +1,344 @@
+package com.lonny.sensorwidget
+
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+data class ChargeLog(val t: Long, val text: String)
+
+data class ChargeState(
+    val running: Boolean = false,
+    val rooted: Boolean? = null,
+    val nodePath: String? = null,
+    val nodeKind: String? = null,
+    val mode: ChargeMode = ChargeMode.ALLOW,
+    val reason: ChargeReason = ChargeReason.NONE,
+    val tempC: Float = Float.NaN,
+    val level: Int = -1,
+    val currentMa: Int? = null,
+    val plugged: Boolean = false,
+    val flat: Boolean = false,
+    val still: Boolean = false,
+    val lux: Float = Float.NaN,
+    val nightScene: Boolean = false,
+    val preAlarm: Boolean = false,
+    val suspended: Boolean = false,
+    val readOnly: Boolean = true,
+    val log: List<ChargeLog> = emptyList(),
+)
+
+object ChargePrefs {
+    private fun p(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    fun enabled(c: Context) = p(c).getBoolean("chg_on", false)
+    fun setEnabled(c: Context, v: Boolean) = p(c).edit().putBoolean("chg_on", v).apply()
+    fun thermalC(c: Context) = p(c).getFloat("chg_thermal", 38f)
+    fun setThermalC(c: Context, v: Float) = p(c).edit().putFloat("chg_thermal", v).apply()
+    fun hysteresisC(c: Context) = p(c).getFloat("chg_hyst", 3f)
+    fun setHysteresisC(c: Context, v: Float) = p(c).edit().putFloat("chg_hyst", v).apply()
+    fun nightCap(c: Context) = p(c).getBoolean("chg_night", true)
+    fun setNightCap(c: Context, v: Boolean) = p(c).edit().putBoolean("chg_night", v).apply()
+    fun nightPercent(c: Context) = p(c).getInt("chg_night_pct", 80)
+    fun setNightPercent(c: Context, v: Int) = p(c).edit().putInt("chg_night_pct", v).apply()
+    fun preAlarmMin(c: Context) = p(c).getInt("chg_prealarm", 30)
+    fun setPreAlarmMin(c: Context, v: Int) = p(c).edit().putInt("chg_prealarm", v).apply()
+}
+
+/**
+ * Applies [ChargePolicy] using battery / IMU / light / next-alarm inputs and [SysfsChargingController].
+ * Without root: runs read-only (status + policy preview) and never mutates sysfs.
+ */
+class ChargeService : Service(), SensorEventListener {
+    companion object {
+        private const val CHANNEL = "charge"
+        private const val NOTIF_ID = 7
+        const val ACTION_START = "start"
+        const val ACTION_STOP = "stop"
+        const val ACTION_RELOAD = "reload"
+        val state = MutableStateFlow(ChargeState())
+
+        fun send(ctx: Context, action: String) {
+            val i = Intent(ctx, ChargeService::class.java).setAction(action)
+            if (action == ACTION_START) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var sm: SensorManager
+    private val handler = Handler(Looper.getMainLooper())
+    private val policy = ChargePolicy()
+    private val ctrl = SysfsChargingController()
+    private val logs = ArrayDeque<ChargeLog>()
+    private var lux = Float.NaN
+    private var gx = 0f; private var gy = 0f; private var gz = 9.8f
+    private var stillSince = 0L
+    private var lastMode = ChargeMode.ALLOW
+    private var rooted: Boolean? = null
+    private var running = false
+
+    private val tick = object : Runnable {
+        override fun run() {
+            tickOnce()
+            handler.postDelayed(this, 5_000)
+        }
+    }
+
+    private val unplug = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == Intent.ACTION_POWER_DISCONNECTED) {
+                restoreCharging("unplug")
+                tickOnce()
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        sm = getSystemService(SensorManager::class.java)
+        scope.launch {
+            RootHelper.recoverIfNeeded(this@ChargeService)
+            ctrl.recoverIfNeeded(this@ChargeService)
+            rooted = RootHelper.probe()
+            publish()
+        }
+        registerReceiver(unplug, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> { stopManager(); return START_NOT_STICKY }
+            ACTION_RELOAD -> loadConfig()
+            ACTION_START, null -> startManager()
+        }
+        return START_STICKY
+    }
+
+    private fun startManager() {
+        if (running) { loadConfig(); return }
+        running = true
+        loadConfig()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, LocaleHelper.wrap(this).getString(R.string.tool_charge), NotificationManager.IMPORTANCE_LOW))
+        ServiceCompat.startForeground(
+            this, NOTIF_ID, notification(),
+            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
+        )
+        sm.getDefaultSensor(Sensor.TYPE_LIGHT)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
+        sm.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+            ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        scope.launch {
+            rooted = RootHelper.probe()
+            if (rooted == true && policy.config.enabled) {
+                ctrl.probe()
+                ctrl.saveRecovery(this@ChargeService)
+            }
+            publish()
+        }
+        handler.post(tick)
+        log("started")
+    }
+
+    private fun stopManager() {
+        running = false
+        handler.removeCallbacks(tick)
+        sm.unregisterListener(this)
+        restoreCharging("stop")
+        policy.reset()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        state.value = ChargeState(rooted = rooted)
+        stopSelf()
+    }
+
+    private fun loadConfig() {
+        policy.config = ChargeConfig(
+            enabled = ChargePrefs.enabled(this),
+            thermalLimitC = ChargePrefs.thermalC(this),
+            thermalHysteresisC = ChargePrefs.hysteresisC(this),
+            nightCapEnabled = ChargePrefs.nightCap(this),
+            nightCapPercent = ChargePrefs.nightPercent(this),
+            nightResumePercent = (ChargePrefs.nightPercent(this) - 5).coerceAtLeast(50),
+            preAlarmMinutes = ChargePrefs.preAlarmMin(this),
+        )
+        if (!policy.config.enabled) {
+            restoreCharging("disabled")
+            policy.reset()
+        }
+        publish()
+    }
+
+    private fun tickOnce() {
+        val bat = BatteryReader.read(this)
+        val now = SystemClock.elapsedRealtime()
+        val flat = abs(gz) > 8.5f && abs(gx) < 2.5f && abs(gy) < 2.5f
+        val still = stillSince != 0L && now - stillSince > 8_000
+        val alarm = nextAlarmMs()
+        val sense = ChargeSense(
+            plugged = bat.plugged != 0,
+            level = bat.level,
+            tempC = bat.tempC,
+            flat = flat,
+            still = still,
+            lux = lux,
+            msToAlarm = alarm,
+        )
+        val d = policy.decide(sense)
+        applyDecision(d)
+        publish(
+            temp = bat.tempC, level = bat.level, current = bat.currentMa, plugged = bat.plugged != 0,
+            flat = flat, still = still, decision = d,
+        )
+    }
+
+    private fun applyDecision(d: ChargeDecision) {
+        val canWrite = rooted == true && policy.config.enabled && ctrl.node != null
+        if (!canWrite) {
+            lastMode = d.mode
+            return
+        }
+        when (d.mode) {
+            ChargeMode.ALLOW -> if (lastMode != ChargeMode.ALLOW || ctrl.suspended) {
+                if (ctrl.applyAllow()) {
+                    log("resume (${d.reason.name.lowercase()})")
+                    ctrl.saveRecovery(this)
+                }
+            }
+            ChargeMode.SUSPEND, ChargeMode.THROTTLE -> if (lastMode == ChargeMode.ALLOW || !ctrl.suspended) {
+                if (ctrl.applySuspend()) {
+                    log("suspend (${d.reason.name.lowercase()})")
+                    ctrl.saveRecovery(this)
+                }
+            }
+        }
+        lastMode = d.mode
+    }
+
+    private fun restoreCharging(why: String) {
+        if (ctrl.node != null || ctrl.suspended) {
+            runBlocking(Dispatchers.IO) {
+                ctrl.restoreOriginal()
+                ctrl.clearRecovery(this@ChargeService)
+            }
+            log("restore ($why)")
+        }
+    }
+
+    private fun nextAlarmMs(): Long? {
+        val am = getSystemService(AlarmManager::class.java) ?: return null
+        val next = am.nextAlarmClock ?: return null
+        val at = next.triggerTime - System.currentTimeMillis()
+        return if (at >= 0) at else null
+    }
+
+    private var gyroMag = 0.0
+    override fun onSensorChanged(e: SensorEvent) {
+        when (e.sensor.type) {
+            Sensor.TYPE_LIGHT -> lux = e.values[0]
+            Sensor.TYPE_GRAVITY, Sensor.TYPE_ACCELEROMETER -> {
+                gx = e.values[0]; gy = e.values[1]; gz = e.values[2]
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                gyroMag = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble()
+                val now = SystemClock.elapsedRealtime()
+                if (gyroMag < 0.03) {
+                    if (stillSince == 0L) stillSince = now
+                } else stillSince = 0L
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun log(msg: String) {
+        logs.addFirst(ChargeLog(System.currentTimeMillis(), msg))
+        while (logs.size > 30) logs.removeLast()
+    }
+
+    private fun publish(
+        temp: Float = state.value.tempC,
+        level: Int = state.value.level,
+        current: Int? = state.value.currentMa,
+        plugged: Boolean = state.value.plugged,
+        flat: Boolean = state.value.flat,
+        still: Boolean = state.value.still,
+        decision: ChargeDecision? = null,
+    ) {
+        val d = decision
+        state.value = ChargeState(
+            running = running,
+            rooted = rooted,
+            nodePath = ctrl.node?.path,
+            nodeKind = ctrl.node?.kind?.name,
+            mode = d?.mode ?: lastMode,
+            reason = d?.reason ?: ChargeReason.NONE,
+            tempC = temp,
+            level = level,
+            currentMa = current,
+            plugged = plugged,
+            flat = flat,
+            still = still,
+            lux = lux,
+            nightScene = d?.nightScene ?: false,
+            preAlarm = d?.preAlarm ?: false,
+            suspended = ctrl.suspended,
+            readOnly = rooted != true || ctrl.node == null,
+            log = logs.toList(),
+        )
+        if (running) getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification())
+    }
+
+    private fun notification(): Notification {
+        val l = LocaleHelper.wrap(this)
+        val text = when {
+            !running -> l.getString(R.string.charge_idle)
+            state.value.readOnly -> l.getString(R.string.charge_readonly)
+            state.value.mode == ChargeMode.SUSPEND -> l.getString(R.string.charge_suspended)
+            else -> l.getString(R.string.charge_allowing)
+        }
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, ChargeActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle(l.getString(R.string.tool_charge))
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(tick)
+        runCatching { unregisterReceiver(unplug) }
+        sm.unregisterListener(this)
+        restoreCharging("destroy")
+        scope.cancel()
+        super.onDestroy()
+    }
+}
