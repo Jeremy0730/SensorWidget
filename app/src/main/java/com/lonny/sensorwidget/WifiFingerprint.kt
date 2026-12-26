@@ -1,6 +1,7 @@
 package com.lonny.sensorwidget
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -202,7 +203,9 @@ class WifiScanner(private val ctx: Context) {
         registered = true
     }
 
+    @SuppressLint("MissingPermission")
     private fun readResults(): List<WifiAp> {
+        if (!hasPermission()) return emptyList()
         val results = runCatching { wifi?.scanResults }.getOrNull() ?: return emptyList()
         return WifiMatch.compact(results.mapNotNull { r ->
             val bssid = r.BSSID ?: return@mapNotNull null

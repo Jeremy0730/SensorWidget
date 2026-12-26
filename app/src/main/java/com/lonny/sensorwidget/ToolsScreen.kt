@@ -16,10 +16,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -42,6 +44,8 @@ fun ToolsScreen(padding: PaddingValues) {
     val track by TrackLive.state.collectAsState()
     val drive by DriveService.state.collectAsState()
     val way by WayService.state.collectAsState()
+    val charge by ChargeService.state.collectAsState()
+    val signal by SignalMapService.state.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
         ToolCard(Icons.Rounded.DirectionsRun, Color(0xFF34C759), stringResource(R.string.tool_tracker), stringResource(R.string.tool_tracker_desc),
@@ -65,6 +69,20 @@ fun ToolsScreen(padding: PaddingValues) {
                 WayMode.IDLE -> null
             }) {
             ctx.startActivity(Intent(ctx, WayActivity::class.java))
+        }
+        Spacer(Modifier.height(12.dp))
+        ToolCard(Icons.Rounded.Bolt, Color(0xFFFF9500), stringResource(R.string.tool_charge), stringResource(R.string.tool_charge_desc),
+            when {
+                charge.running && charge.mode == ChargeMode.SUSPEND -> stringResource(R.string.charge_suspended)
+                charge.running -> stringResource(R.string.charge_allowing)
+                else -> null
+            }) {
+            ctx.startActivity(Intent(ctx, ChargeActivity::class.java))
+        }
+        Spacer(Modifier.height(12.dp))
+        ToolCard(Icons.Rounded.WifiTethering, Color(0xFF5856D6), stringResource(R.string.tool_signalmap), stringResource(R.string.tool_signalmap_desc),
+            if (signal.running) stringResource(R.string.signalmap_notif, signal.samples.size, signal.steps) else null) {
+            ctx.startActivity(Intent(ctx, SignalMapActivity::class.java))
         }
         Spacer(Modifier.height(24.dp))
     }

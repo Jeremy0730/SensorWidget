@@ -46,6 +46,8 @@
 | `WayMatch` | 返回时按路口序列匹配来路 |
 | 直接回起点模式 | 返回时故意不走原路，不强行拉回路线，直接指向起点；重新走回原路后自动恢复 |
 | Root 增强模式（可选） | 已 Root 设备上关闭 Wi‑Fi 扫描限速、采集 Wi‑Fi 指纹作室内闭环锚点、完整 GNSS 跟踪、息屏保活；无 Root 或关闭时行为不变（`RootHelper` / `WifiFingerprint`） |
+| 温控智能充电（可选） | 按电池温度与夜间静置场景暂停/限充，闹钟前补电；Root 写 sysfs，无 Root 只读（`ChargePolicy` / `SysfsChargingController`） |
+| 信号热力图 | 室内 PDR 采样 Wi‑Fi / 蜂窝，IDW 二维热力图、筛选与导出（`SignalHeatmapGrid`） |
 
 **停车自动记位**（默认关闭，在“设置”或原路找回首页打开）：开车后步行离开时自动开始记录，再次开车时自动结束并存入历史。
 - 判断开车：连接了 Android Auto，或 GPS 速度持续超过 25 km/h；判断停车：开车之后出现连续步伐。逻辑在 `ParkDetector`，由常驻的 `MonitorService` 运行。

@@ -66,10 +66,21 @@
         <activity android:name=".WayActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".WayDebugActivity" android:exported="false" />
         <activity android:name=".AccelActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".ChargeActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity android:name=".SignalMapActivity" android:exported="false" android:launchMode="singleTop" />
 
         <service android:name=".TrackService" android:exported="false" android:foregroundServiceType="location" />
         <service android:name=".DriveService" android:exported="false" android:foregroundServiceType="location" />
         <service android:name=".WayService" android:exported="false" android:foregroundServiceType="location" />
+        <service
+            android:name=".ChargeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Thermal smart charging and bypass power management with sensor-driven policy" />
+        </service>
+        <service android:name=".SignalMapService" android:exported="false" android:foregroundServiceType="location" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
