@@ -120,6 +120,12 @@ data class WayState(
     val geo: GeoRef? = null,
     /** Started by itself after parking ([ParkWatch]). */
     val auto: Boolean = false,
+    /** Root Enhanced Mode is armed for this session (toggle on + root available). */
+    val rootActive: Boolean = false,
+    /** Outbound Wi‑Fi fingerprint anchors collected this session. */
+    val wifiAnchors: Int = 0,
+    /** High-confidence Wi‑Fi matches applied while returning. */
+    val wifiMatches: Int = 0,
 )
 
 /** Local track frame (metres, north-up) ↔ latitude / longitude: track point ([ax0], [ay0]) is at ([lat0], [lon0]). */
@@ -162,6 +168,10 @@ object WayPrefs {
         p(c).edit().putString("way_tests", a.toString()).apply()
     }
     fun clearTests(c: Context) { p(c).edit().remove("way_tests").apply() }
+
+    /** Opt-in Root Enhanced Mode for Way (Wi‑Fi anchors, scan throttle off, full GNSS, keep-alive). */
+    fun rootEnhanced(c: Context) = p(c).getBoolean("way_root", false)
+    fun setRootEnhanced(c: Context, v: Boolean) = p(c).edit().putBoolean("way_root", v).apply()
 }
 
 /**
@@ -236,6 +246,17 @@ class WayService : Service(), SensorEventListener {
     private val marks = ArrayList<Mark>()
     private var test = false
     private var auto = false
+    // ---- Root Enhanced Mode (Wi‑Fi fingerprints + system tweaks) ----
+    private var rootActive = false
+    /** Bumped on disarm so a late [armRootSession] cannot leave global settings unrestored. */
+    private var rootGen = 0
+    private val wifiAnchors = ArrayList<WifiFp>()
+    private var wifiMatches = 0
+    private var wifiScanner: WifiScanner? = null
+    private var lastWifiScanAt = 0L
+    private var lastWifiRecordDist = -1.0
+    private var lastWifiMatchAt = 0L
+    private var lastWifiMatchIdx = -1
     // Saving power in automatic recordings (see [restCheck]).
     private var activeAt = 0L
     private var resting = false
@@ -393,6 +414,8 @@ class WayService : Service(), SensorEventListener {
             addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_USER_PRESENT)
         })
         onUi = { shown -> uiShown = shown; if (shown) { activeAt = SystemClock.elapsedRealtime(); wakeUp() }; log?.line("UI", SystemClock.elapsedRealtimeNanos(), if (shown) 1 else 0) }
+        // A previous process may have died while holding global Wi‑Fi / GNSS settings.
+        scope.launch { RootHelper.recoverIfNeeded(this@WayService) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -426,12 +449,14 @@ class WayService : Service(), SensorEventListener {
         trail.clear(); x = 0.0; y = 0.0; floor = 0; steps = 0; distance = 0.0
         back.clear(); backSnapshot = emptyList(); direct = false; stepDir.clear(); relock.clear()
         relocks = 0; lastRelockAt = 0L; ownCount = 0; lastEst = null
+        clearWifiSession()
         ekf = PdrEkf(); reframe = false; lat0 = Double.NaN; gpsGoodAt = 0L; gpsUsed = false
         trail += WPt(0.0, 0.0, 0, started); trailSnapshot = trail.toList(); trailGood = 0
         mode = WayMode.RECORDING
         if (!startSensors()) { stopSelf(); return }
         log = WayLog(this, started, auto).also { it.line("START", k, if (test) 1 else 0, if (auto) 1 else 0); logDevice(it) }
         startRestCheck()
+        armRootSession()
         save(); publish(true)
     }
 
@@ -456,6 +481,20 @@ class WayService : Service(), SensorEventListener {
             }
             trail.clear(); trail += WayHistory.points(o.getJSONArray("pts"))
             back.clear(); o.optJSONArray("back")?.let { back += WayHistory.points(it) }
+            clearWifiSession()
+            o.optJSONArray("wifi")?.let { w ->
+                for (i in 0 until w.length()) {
+                    val r = w.getJSONArray(i)
+                    val aps = ArrayList<WifiAp>()
+                    val arr = r.getJSONArray(4)
+                    for (j in 0 until arr.length()) {
+                        val a = arr.getJSONArray(j)
+                        aps += WifiAp.of(a.getString(0), a.getInt(1))
+                    }
+                    wifiAnchors += WifiFp(r.getDouble(0), r.getDouble(1), r.getInt(2), r.getLong(3), aps)
+                }
+            }
+            wifiMatches = o.optInt("wifiMatches", 0)
         }.onFailure { f.delete(); stopSelf(); return }
         trail.lastOrNull()?.let { floor = it.floor; if (ekf.x == 0.0 && ekf.y == 0.0) ekf.reset(it.x, it.y, 1.0) }
         trailGood = (trail.size - 1).coerceAtLeast(0)
@@ -465,6 +504,7 @@ class WayService : Service(), SensorEventListener {
         if (!startSensors()) { stopSelf(); return }
         log = WayLog(this, started, auto).also { it.line("RESTORE", k); logDevice(it) }
         startRestCheck()
+        armRootSession()
         publish(true)
     }
 
@@ -547,13 +587,15 @@ class WayService : Service(), SensorEventListener {
         if (gpsUsed && ekf.p[3][3] < 0.03 * 0.03 && abs(ekf.scale - 1) > 0.02)
             WayPrefs.setK(this, (k * ekf.scale).coerceIn(0.3, 0.7), "gps")
         stopSensing()
+        disarmRootSession()
         getSystemService(NotificationManager::class.java).cancel(ParkWatch.NOTIF_ID)
-        log?.paused = false; log?.line("END", steps, distance, x, y, floor); log?.close(); log = null
+        log?.paused = false; log?.line("END", steps, distance, x, y, floor, wifiAnchors.size, wifiMatches); log?.close(); log = null
         // Keep the walk (path both ways, landmarks, note, photo) in the history instead of throwing it away.
         // Automatic ones only if somebody really walked off.
         if (!discard && !test && steps > (if (auto && marks.isEmpty() && note.isBlank() && photo == null) 20 else 0)) runCatching { save(); WayHistory.archive(this, sessionFile(this), photoFile(this), System.currentTimeMillis()) }
         sessionFile(this).delete(); photoFile(this).delete()
         mode = WayMode.IDLE
+        clearWifiSession()
         state.value = WayState()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -565,8 +607,102 @@ class WayService : Service(), SensorEventListener {
         asleep = false
     }
 
+    // ================= Root Enhanced Mode =================
+
+    private fun clearWifiSession() {
+        wifiAnchors.clear(); wifiMatches = 0; lastWifiRecordDist = -1.0
+        lastWifiMatchAt = 0L; lastWifiMatchIdx = -1; rootActive = false
+        wifiScanner?.close(); wifiScanner = null
+    }
+
+    private fun armRootSession() {
+        val want = WayPrefs.rootEnhanced(this)
+        val gen = rootGen
+        scope.launch {
+            val on = RootHelper.startSession(this@WayService, want)
+            if (gen != rootGen) {
+                // Finished (or destroyed) while probing / applying — undo immediately.
+                RootHelper.endSession(this@WayService)
+                return@launch
+            }
+            rootActive = on
+            if (on) {
+                wifiScanner = WifiScanner(this@WayService)
+                log?.line("ROOT", 1, if (RootHelper.isRooted()) 1 else 0)
+            } else if (want) {
+                log?.line("ROOT", 0, if (RootHelper.isRooted()) 1 else 0)
+            }
+            publish(true)
+        }
+    }
+
+    private fun disarmRootSession() {
+        rootGen++
+        wifiScanner?.close(); wifiScanner = null
+        rootActive = false
+        // Must complete even when [onDestroy] is about to cancel [scope].
+        kotlinx.coroutines.runBlocking(Dispatchers.IO) { RootHelper.endSession(this@WayService) }
+    }
+
+    /**
+     * While Root Enhanced Mode is active: scan Wi‑Fi every few metres. During recording, store compact fingerprints
+     * on the outbound trail; during return, match live scans against those anchors and pull the EKF gently.
+     */
+    private fun maybeWifiScan(record: Boolean) {
+        if (!rootActive) return
+        val scanner = wifiScanner ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWifiScanAt < 3_000) return
+        if (record) {
+            if (lastWifiRecordDist >= 0 && distance - lastWifiRecordDist < 4.0) return
+        } else if (now - lastWifiMatchAt < 4_000) return
+        lastWifiScanAt = now
+        scanner.scan { aps ->
+            if (aps.isEmpty() || mode == WayMode.IDLE) return@scan
+            val compact = WifiMatch.compact(aps)
+            if (record) {
+                if (compact.size < WifiMatch.MIN_SHARED) return@scan
+                val fp = WifiFp(x, y, floor, System.currentTimeMillis(), compact)
+                wifiAnchors += fp
+                lastWifiRecordDist = distance
+                log?.line("WIFI", fp.x, fp.y, fp.floor, compact.size, compact.joinToString(";") { "${it.bssid}:${it.rssi}" })
+                publish(true)
+            } else {
+                applyWifiMatch(compact)
+            }
+        }
+    }
+
+    private fun applyWifiMatch(live: List<WifiAp>) {
+        if (mode != WayMode.RETURNING || planning || direct) return
+        val outdoors = SystemClock.elapsedRealtime() - gpsGoodAt < 5000
+        if (outdoors) return // GPS already steers outdoors
+        val hit = WifiMatch.findBest(live, wifiAnchors, ekf.x, ekf.y, floor) ?: run {
+            log?.line("WIFIMISS", live.size, wifiAnchors.size)
+            return
+        }
+        // Avoid hammering the same anchor repeatedly.
+        if (hit.index == lastWifiMatchIdx && SystemClock.elapsedRealtime() - lastWifiMatchAt < 12_000) return
+        val sigma = WifiMatch.sigma(hit.score.confidence)
+        val ok = ekf.positionBounded(hit.fp.x, hit.fp.y, sigma, maxInnovM = WifiMatch.MAX_HARD_M)
+        log?.line(
+            if (ok) "WIFIMATCH" else "WIFIREJECT",
+            hit.index, hit.score.confidence, hit.score.shared, hit.score.jaccard, hit.score.l1,
+            hit.fp.x, hit.fp.y, ekf.x, ekf.y, sigma,
+        )
+        if (!ok) return
+        x = ekf.x; y = ekf.y
+        matcher?.relocate(ekf.x, ekf.y, floor)
+        wifiMatches++
+        lastWifiMatchAt = SystemClock.elapsedRealtime()
+        lastWifiMatchIdx = hit.index
+        publish(true)
+    }
+
     override fun onDestroy() {
         stopSensing()
+        // Always restore global settings even if the session file is kept for crash recovery.
+        disarmRootSession()
         runCatching { unregisterReceiver(screenReceiver) }
         onUi = null
         if (mode != WayMode.IDLE) save()
@@ -956,7 +1092,11 @@ class WayService : Service(), SensorEventListener {
         if (mode == WayMode.RECORDING) {
             val last = trail.last()
             if (hypot(x - last.x, y - last.y) >= 1.0) { trail += WPt(x, y, floor, System.currentTimeMillis()); trailSnapshot = trail.toList() }
-        } else if (mode == WayMode.RETURNING) { addBack(); guide() }
+            maybeWifiScan(record = true)
+        } else if (mode == WayMode.RETURNING) {
+            addBack(); guide()
+            maybeWifiScan(record = false)
+        }
         if (now - lastSave > 15_000) save()
         publish(true)
     }
@@ -1216,6 +1356,13 @@ class WayService : Service(), SensorEventListener {
             val m = marks[i]
             if (m.t >= from.t && m.floor == from.floor) { val f = frac(m.t); marks[i] = m.copy(x = m.x + dx * f, y = m.y + dy * f) }
         }
+        for (i in wifiAnchors.indices) {
+            val w = wifiAnchors[i]
+            if (w.t >= from.t && w.floor == from.floor) {
+                val f = frac(w.t)
+                wifiAnchors[i] = w.copy(x = w.x + dx * f, y = w.y + dy * f)
+            }
+        }
         trailSnapshot = trail.toList()
     }
 
@@ -1405,6 +1552,7 @@ class WayService : Service(), SensorEventListener {
             marks.toList(), test, grid.axis(), bias.applied[2] * 60, WayCalib.typicalStep(k) * ekf.scale, stillSince != 0L,
             ekf.biasSigmaDeg, now - gpsGoodAt < 5000,
             backSnapshot, direct, if (absolute && !reframe && !lat0.isNaN()) GeoRef(lat0, lon0, ax0, ay0) else null, auto,
+            rootActive, wifiAnchors.size, wifiMatches,
         )
         if (force) getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notification())
     }
@@ -1419,6 +1567,14 @@ class WayService : Service(), SensorEventListener {
             .put("anx", anchorX).put("any", anchorY).put("anf", anchorFloor)
             .put("ekf", JSONArray().apply { ekf.save().forEach { put(it) } }).put("gpsUsed", gpsUsed)
             .put("marks", JSONArray().apply { marks.forEach { m -> put(JSONArray().put(m.id).put(m.x).put(m.y).put(m.floor).put(m.label).put(m.t)) } })
+            .put("wifiMatches", wifiMatches)
+            .put("wifi", JSONArray().apply {
+                wifiAnchors.forEach { w ->
+                    put(JSONArray().put(w.x).put(w.y).put(w.floor).put(w.t).put(JSONArray().apply {
+                        w.aps.forEach { a -> put(JSONArray().put(a.bssid).put(a.rssi)) }
+                    }))
+                }
+            })
         declination?.let { o.put("decl", it) }
         if (!lat0.isNaN()) o.put("lat0", lat0).put("lon0", lon0).put("ax0", ax0).put("ay0", ay0)
         val arr = JSONArray()

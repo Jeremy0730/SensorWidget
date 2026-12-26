@@ -175,9 +175,11 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
             }
         }
 
-        // ---------- parking ----------
+        // ---------- parking / Root Enhanced Mode ----------
         SectionTitle(stringResource(R.string.tool_way))
         ParkSettingCard(resumeTick)
+        Spacer(Modifier.height(12.dp))
+        RootSettingCard(resumeTick)
 
         // ---------- background ----------
         SectionTitle(stringResource(R.string.set_background))
