@@ -13,6 +13,13 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Wi‑Fi fingerprint anchors for Root Enhanced Mode (indoor loop-closure). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- Used with location for indoor Wi‑Fi fingerprinting (not neverForLocation). -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+    <!-- Android 12+: allow IMU above 200 Hz when Root Enhanced Mode keeps sensors alive screen-off. -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <!-- Noticing the walk away from the car with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Only to list both SIMs (and carrier names) in the signal card; signal strength itself needs no permission. -->

@@ -313,6 +313,9 @@ private fun Stats(s: WayState) {
                 s.gridAxis?.let { stringResource(R.string.way_grid_on) },
                 if (abs(s.driftPerMin) >= 0.05) stringResource(R.string.way_drift, s.driftPerMin) else null,
                 if (s.still) stringResource(R.string.way_still) else null,
+                if (s.rootActive) stringResource(R.string.way_root_on) else null,
+                if (s.rootActive && (s.wifiAnchors > 0 || s.wifiMatches > 0))
+                    stringResource(R.string.way_root_wifi, s.wifiAnchors, s.wifiMatches) else null,
             ).joinToString(" · "),
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

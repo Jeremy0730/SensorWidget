@@ -467,4 +467,11 @@
     <string name="park_need_background">需要把定位权限改为“始终允许”，锁屏时才能发现停车</string>
     <string name="park_need_battery">需要忽略电池优化，否则系统可能不让后台自动开始记录</string>
     <string name="park_fix">去设置</string>
+    <string name="way_root_title">Root 增强模式</string>
+    <string name="way_root_desc">在已 Root 的手机（KernelSU / Magisk）上，用 Wi‑Fi 指纹锚点、关闭扫描限速、完整 GNSS 跟踪和息屏保活，显著提升室内原路找回精度。关闭或无 Root 时行为完全不变</string>
+    <string name="way_root_need_root">未检测到 Root（su）。开关可保持打开，授权 Root 后下次记录时生效</string>
+    <string name="way_root_on">Root 增强</string>
+    <string name="way_root_wifi">Wi‑Fi 锚点 %1$d · 匹配 %2$d</string>
+    <string name="way_debug_root">Root 增强</string>
+    <string name="way_debug_wifi">Wi‑Fi 锚点 / 匹配</string>
 </resources>

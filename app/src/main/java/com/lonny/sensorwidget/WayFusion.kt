@@ -90,6 +90,20 @@ class PdrEkf(x0: Double = 0.0, y0: Double = 0.0) {
     fun position(zx: Double, zy: Double, sigma: Double) = correct2(zx - v[0], zy - v[1], sq(sigma), sq(sigma))
 
     /**
+     * Bounded position observation for Wi‑Fi / loop-closure anchors. Rejects when the innovation exceeds
+     * [maxInnovM] (or ~4σ of the filter's own position uncertainty, whichever is larger), so a bad match
+     * cannot yank the track across the building.
+     */
+    fun positionBounded(zx: Double, zy: Double, sigma: Double, maxInnovM: Double = 25.0): Boolean {
+        val dx = zx - v[0]; val dy = zy - v[1]
+        val innov = sqrt(dx * dx + dy * dy)
+        val allow = max(maxInnovM, 4.0 * posSigma)
+        if (innov > allow) return false
+        position(zx, zy, sigma)
+        return true
+    }
+
+    /**
      * Observation of the heading bias: [innovDeg] = how much the walking bearing should rotate (clockwise +),
      * i.e. measured minus predicted. Rejected if implausible given both uncertainties (3 σ). Returns true if used.
      */
