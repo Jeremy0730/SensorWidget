@@ -1116,6 +1116,7 @@ class WayService : Service(), SensorEventListener {
                 log?.line("JM", ev.vertex, ev.turn.angle, ev.turn.atDist, m.scale)
                 warnedLost = false
                 if (!outdoors) snapToRoute(1.0)
+                if (m.scaleLearned) ekf.nudgeScale(m.scale)
             }
             is MatchEvent.Unmatched -> {
                 log?.line("JU", ev.turn.angle, ev.turn.atDist)
@@ -1140,7 +1141,8 @@ class WayService : Service(), SensorEventListener {
         if (fresh && (away.against > AwayWatch.INDOORS_M || m.wayPast)) { replanFromWalk(); return }
         if (opposed || m.missedTurn) return
         // Along-track uncertainty grows with the distance since the last confirmed junction.
-        snapToRoute(1.5 + 0.05 * m.sinceAnchor)
+        // Held at an unconfirmed junction: the route point is stuck there, so snapping would pull the EKF backward.
+        if (m.progress().toNext > 0.0) snapToRoute(1.5 + 0.05 * m.sinceAnchor)
         val legBearing = m.point().second
         if (m.straight && legBearing != null && m.sinceAnchor > 2 && m.progress().toNext > 3) {
             val d = WayMath.angleDiff(bearing, legBearing)
@@ -1159,7 +1161,7 @@ class WayService : Service(), SensorEventListener {
 
     private fun snapToRoute(sigma: Double) {
         val pt = matcher?.point()?.first ?: return
-        if (pt.floor == floor) ekf.position(pt.x, pt.y, sigma)
+        if (pt.floor == floor) ekf.position(pt.x, pt.y, sigma, updateScale = false)
     }
 
     // ================= floors =================
@@ -1464,7 +1466,7 @@ class WayService : Service(), SensorEventListener {
         }
         if (byJunctions) {
             // Turned off the route and kept going: plan again from here (the position was on the route at the turn).
-            if (m!!.lost > 20) { plan(ReturnKind.SHORTEST, rerouted = true); return }
+            if (m!!.lost > 20) { plan(kind, rerouted = true); return }
             if (m.missedTurn && warnedMissed != p.seg) { warnedMissed = p.seg; say { c -> c.getString(R.string.way_v_missed_turn) }; buzz() }
         } else if (p.offRoute > OFF_ROUTE_M && route.getOrNull(p.seg)?.floor == floor) {
             // Outdoors, well away from the route and staying away: that is a choice (another street home), not a

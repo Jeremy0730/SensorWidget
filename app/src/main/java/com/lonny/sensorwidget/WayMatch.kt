@@ -116,6 +116,8 @@ class RouteMatcher(private val route: List<RPt>) {
      * to the recording, which used the same step model, so it also absorbs what the two walks have in common.
      */
     var scale = 1.0; private set
+    /** True once a confirmed junction leg was reliable enough to update [scale]. */
+    var scaleLearned = false; private set
     val straight get() = detector.straight
 
     init {
@@ -256,8 +258,10 @@ class RouteMatcher(private val route: List<RPt>) {
         val leg = at - anchorCum
         val fit = (walkedAtTurn - leg) / (2.0 + 0.15 * leg)
         // A turn is placed to within a couple of metres, so short legs say little: weight by length.
-        if (leg >= 15 && walkedAtTurn > 1 && abs(fit) < 1.0)
+        if (leg >= 15 && walkedAtTurn > 1 && abs(fit) < 1.0) {
             scale = (scale + 0.3 * minOf(1.0, leg / 60) * (scale * leg / walkedAtTurn - scale)).coerceIn(0.75, 1.3)
+            scaleLearned = true
+        }
         anchorIdx = b.second; anchorCum = at; walked = t.since
         lost = 0.0
         return MatchEvent.Matched(b.second, t)

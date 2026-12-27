@@ -86,8 +86,19 @@ class PdrEkf(x0: Double = 0.0, y0: Double = 0.0) {
         return Gps.ACCEPTED
     }
 
-    /** Direct position observation (landmark, route) with standard deviation [sigma] metres. Not gated. */
-    fun position(zx: Double, zy: Double, sigma: Double) = correct2(zx - v[0], zy - v[1], sq(sigma), sq(sigma))
+    /**
+     * Direct position observation (landmark, route) with standard deviation [sigma] metres. Not gated.
+     * [updateScale] false (route snapping) zeroes the stride-scale Kalman gain so the snap cannot drag s.
+     */
+    fun position(zx: Double, zy: Double, sigma: Double, updateScale: Boolean = true) =
+        correct2(zx - v[0], zy - v[1], sq(sigma), sq(sigma), updateScale)
+
+    /** Gently move the stride scale toward a scale learned from confirmed junctions. */
+    fun nudgeScale(target: Double, weight: Double = 0.35) {
+        val t = target.coerceIn(0.6, 1.5)
+        val w = weight.coerceIn(0.0, 1.0)
+        v[3] = (v[3] + w * (t - v[3])).coerceIn(0.6, 1.5)
+    }
 
     /**
      * Bounded position observation for Wi‑Fi / loop-closure anchors. Rejects when the innovation exceeds
@@ -147,12 +158,13 @@ class PdrEkf(x0: Double = 0.0, y0: Double = 0.0) {
         for (i in 0..3) for (j in 0..3) p[i][j] = if (i == j) a[4 + i] else 0.0
     }
 
-    private fun correct2(nx: Double, ny: Double, r0: Double, r1: Double) {
+    private fun correct2(nx: Double, ny: Double, r0: Double, r1: Double, updateScale: Boolean = true) {
         val s00 = p[0][0] + r0; val s01 = p[0][1]; val s10 = p[1][0]; val s11 = p[1][1] + r1
         val det = s00 * s11 - s01 * s10
         val i00 = s11 / det; val i01 = -s01 / det; val i10 = -s10 / det; val i11 = s00 / det
         // K = P Hᵀ S⁻¹, with H = [I 0].
         val k = Array(4) { i -> doubleArrayOf(p[i][0] * i00 + p[i][1] * i10, p[i][0] * i01 + p[i][1] * i11) }
+        if (!updateScale) { k[3][0] = 0.0; k[3][1] = 0.0 }
         for (i in 0..3) v[i] += k[i][0] * nx + k[i][1] * ny
         val n = Array(4) { i -> DoubleArray(4) { j -> p[i][j] - k[i][0] * p[0][j] - k[i][1] * p[1][j] } }
         set(n); clamp()

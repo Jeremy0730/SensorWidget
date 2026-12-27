@@ -98,6 +98,7 @@ class MainActivity : LocalizedActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         MonitorService.start(this, reload = true)
+        GestureTriggerService.syncWithPrefs(this)
         resumeTick.intValue++
     }
 }

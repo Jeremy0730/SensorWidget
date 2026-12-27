@@ -20,6 +20,8 @@
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
     <!-- Android 12+: allow IMU above 200 Hz when Root Enhanced Mode keeps sensors alive screen-off. -->
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Noticing the walk away from the car with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Only to list both SIMs (and carrier names) in the signal card; signal strength itself needs no permission. -->
@@ -68,6 +70,7 @@
         <activity android:name=".AccelActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".ChargeActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".SignalMapActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity android:name=".GestureActivity" android:exported="false" android:launchMode="singleTop" />
 
         <service android:name=".TrackService" android:exported="false" android:foregroundServiceType="location" />
         <service android:name=".DriveService" android:exported="false" android:foregroundServiceType="location" />
@@ -97,6 +100,15 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Live battery temperature and sensor readings for the home screen widget" />
+        </service>
+
+        <service
+            android:name=".GestureTriggerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Off-screen physical gesture trigger using accelerometer, gyroscope, and proximity sensors" />
         </service>
 
         <receiver android:name=".WidgetProvider" android:exported="true">

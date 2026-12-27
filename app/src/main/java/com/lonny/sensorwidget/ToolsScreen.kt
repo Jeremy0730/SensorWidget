@@ -46,6 +46,7 @@ fun ToolsScreen(padding: PaddingValues) {
     val way by WayService.state.collectAsState()
     val charge by ChargeService.state.collectAsState()
     val signal by SignalMapService.state.collectAsState()
+    val gesture by GestureTriggerService.state.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
         ToolCard(Icons.Rounded.DirectionsRun, Color(0xFF34C759), stringResource(R.string.tool_tracker), stringResource(R.string.tool_tracker_desc),
@@ -83,6 +84,15 @@ fun ToolsScreen(padding: PaddingValues) {
         ToolCard(Icons.Rounded.WifiTethering, Color(0xFF5856D6), stringResource(R.string.tool_signalmap), stringResource(R.string.tool_signalmap_desc),
             if (signal.running) stringResource(R.string.signalmap_notif, signal.samples.size, signal.steps) else null) {
             ctx.startActivity(Intent(ctx, SignalMapActivity::class.java))
+        }
+        Spacer(Modifier.height(12.dp))
+        ToolCard(Icons.Rounded.Bolt, Color(0xFFAF52DE), stringResource(R.string.tool_gesture), stringResource(R.string.tool_gesture_desc),
+            when {
+                gesture.recording -> stringResource(R.string.gesture_status_recording)
+                gesture.running -> stringResource(R.string.gesture_status_standby)
+                else -> null
+            }) {
+            ctx.startActivity(Intent(ctx, GestureActivity::class.java))
         }
         Spacer(Modifier.height(24.dp))
     }
