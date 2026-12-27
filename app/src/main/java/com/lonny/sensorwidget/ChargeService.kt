@@ -15,11 +15,13 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +46,9 @@ data class ChargeState(
     val level: Int = -1,
     val currentMa: Int? = null,
     val plugged: Boolean = false,
+    val pluggedUsb: Boolean = false,
+    val plugSource: Int = 0,
+    val adbEnabled: Boolean = false,
     val flat: Boolean = false,
     val still: Boolean = false,
     val lux: Float = Float.NaN,
@@ -68,10 +73,14 @@ object ChargePrefs {
     fun setNightPercent(c: Context, v: Int) = p(c).edit().putInt("chg_night_pct", v).apply()
     fun preAlarmMin(c: Context) = p(c).getInt("chg_prealarm", 30)
     fun setPreAlarmMin(c: Context, v: Int) = p(c).edit().putInt("chg_prealarm", v).apply()
+    fun usbDebugBypass(c: Context) = p(c).getBoolean("chg_usb_adb_bypass", false)
+    fun setUsbDebugBypass(c: Context, v: Boolean) = p(c).edit().putBoolean("chg_usb_adb_bypass", v).apply()
+    fun manualBypass(c: Context) = p(c).getBoolean("chg_manual_bypass", false)
+    fun setManualBypass(c: Context, v: Boolean) = p(c).edit().putBoolean("chg_manual_bypass", v).apply()
 }
 
 /**
- * Applies [ChargePolicy] using battery / IMU / light / next-alarm inputs and [SysfsChargingController].
+ * Applies [ChargePolicy] using battery / IMU / light / next-alarm / USB+ADB inputs and [SysfsChargingController].
  * Without root: runs read-only (status + policy preview) and never mutates sysfs.
  */
 class ChargeService : Service(), SensorEventListener {
@@ -87,6 +96,14 @@ class ChargeService : Service(), SensorEventListener {
             val i = Intent(ctx, ChargeService::class.java).setAction(action)
             if (action == ACTION_START) ctx.startForegroundService(i) else ctx.startService(i)
         }
+
+        fun isUsbPlugged(plugged: Int): Boolean =
+            plugged == BatteryManager.BATTERY_PLUGGED_USB ||
+                (plugged and BatteryManager.BATTERY_PLUGGED_USB) != 0
+
+        fun isAdbEnabled(ctx: Context): Boolean =
+            runCatching { Settings.Global.getInt(ctx.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1 }
+                .getOrDefault(false)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -109,11 +126,15 @@ class ChargeService : Service(), SensorEventListener {
         }
     }
 
-    private val unplug = object : BroadcastReceiver() {
+    private val powerEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == Intent.ACTION_POWER_DISCONNECTED) {
-                restoreCharging("unplug")
-                tickOnce()
+            when (i.action) {
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    restoreCharging("unplug")
+                    tickOnce()
+                }
+                Intent.ACTION_POWER_CONNECTED,
+                Intent.ACTION_BATTERY_CHANGED -> tickOnce()
             }
         }
     }
@@ -129,20 +150,28 @@ class ChargeService : Service(), SensorEventListener {
             rooted = RootHelper.probe()
             publish()
         }
-        registerReceiver(unplug, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+        }
+        registerReceiver(powerEvents, filter)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopManager(); return START_NOT_STICKY }
-            ACTION_RELOAD -> loadConfig()
+            ACTION_RELOAD -> {
+                loadConfig()
+                if (running) tickOnce()
+            }
             ACTION_START, null -> startManager()
         }
         return START_STICKY
     }
 
     private fun startManager() {
-        if (running) { loadConfig(); return }
+        if (running) { loadConfig(); tickOnce(); return }
         running = true
         loadConfig()
         val nm = getSystemService(NotificationManager::class.java)
@@ -162,6 +191,7 @@ class ChargeService : Service(), SensorEventListener {
                 ctrl.saveRecovery(this@ChargeService)
             }
             publish()
+            tickOnce()
         }
         handler.post(tick)
         log("started")
@@ -187,6 +217,8 @@ class ChargeService : Service(), SensorEventListener {
             nightCapPercent = ChargePrefs.nightPercent(this),
             nightResumePercent = (ChargePrefs.nightPercent(this) - 5).coerceAtLeast(50),
             preAlarmMinutes = ChargePrefs.preAlarmMin(this),
+            usbDebugBypassEnabled = ChargePrefs.usbDebugBypass(this),
+            manualBypassEnabled = ChargePrefs.manualBypass(this),
         )
         if (!policy.config.enabled) {
             restoreCharging("disabled")
@@ -201,6 +233,8 @@ class ChargeService : Service(), SensorEventListener {
         val flat = abs(gz) > 8.5f && abs(gx) < 2.5f && abs(gy) < 2.5f
         val still = stillSince != 0L && now - stillSince > 8_000
         val alarm = nextAlarmMs()
+        val usb = isUsbPlugged(bat.plugged)
+        val adb = isAdbEnabled(this)
         val sense = ChargeSense(
             plugged = bat.plugged != 0,
             level = bat.level,
@@ -209,12 +243,15 @@ class ChargeService : Service(), SensorEventListener {
             still = still,
             lux = lux,
             msToAlarm = alarm,
+            pluggedUsb = usb,
+            adbEnabled = adb,
         )
         val d = policy.decide(sense)
         applyDecision(d)
         publish(
-            temp = bat.tempC, level = bat.level, current = bat.currentMa, plugged = bat.plugged != 0,
-            flat = flat, still = still, decision = d,
+            temp = bat.tempC, level = bat.level, current = bat.currentMa,
+            plugged = bat.plugged != 0, pluggedUsb = usb, plugSource = bat.plugged,
+            adbEnabled = adb, flat = flat, still = still, decision = d,
         )
     }
 
@@ -287,6 +324,9 @@ class ChargeService : Service(), SensorEventListener {
         level: Int = state.value.level,
         current: Int? = state.value.currentMa,
         plugged: Boolean = state.value.plugged,
+        pluggedUsb: Boolean = state.value.pluggedUsb,
+        plugSource: Int = state.value.plugSource,
+        adbEnabled: Boolean = state.value.adbEnabled,
         flat: Boolean = state.value.flat,
         still: Boolean = state.value.still,
         decision: ChargeDecision? = null,
@@ -303,6 +343,9 @@ class ChargeService : Service(), SensorEventListener {
             level = level,
             currentMa = current,
             plugged = plugged,
+            pluggedUsb = pluggedUsb,
+            plugSource = plugSource,
+            adbEnabled = adbEnabled,
             flat = flat,
             still = still,
             lux = lux,
@@ -320,7 +363,13 @@ class ChargeService : Service(), SensorEventListener {
         val text = when {
             !running -> l.getString(R.string.charge_idle)
             state.value.readOnly -> l.getString(R.string.charge_readonly)
-            state.value.mode == ChargeMode.SUSPEND -> l.getString(R.string.charge_suspended)
+            state.value.mode == ChargeMode.SUSPEND -> when (state.value.reason) {
+                ChargeReason.USB_DEBUG_BYPASS -> l.getString(R.string.charge_badge_usb_debug)
+                ChargeReason.MANUAL_BYPASS -> l.getString(R.string.charge_badge_bypass)
+                ChargeReason.THERMAL -> l.getString(R.string.charge_badge_thermal)
+                ChargeReason.NIGHT_CAP -> l.getString(R.string.charge_badge_night)
+                else -> l.getString(R.string.charge_suspended)
+            }
             else -> l.getString(R.string.charge_allowing)
         }
         val pi = PendingIntent.getActivity(this, 0, Intent(this, ChargeActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -335,7 +384,7 @@ class ChargeService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
-        runCatching { unregisterReceiver(unplug) }
+        runCatching { unregisterReceiver(powerEvents) }
         sm.unregisterListener(this)
         restoreCharging("destroy")
         scope.cancel()

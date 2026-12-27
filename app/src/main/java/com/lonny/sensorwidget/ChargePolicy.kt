@@ -1,10 +1,14 @@
 package com.lonny.sensorwidget
 
 /**
- * Pure policy for thermal / night smart charging (unit-tested).
+ * Pure policy for thermal / night / bypass smart charging (unit-tested).
  *
- * Inputs come from [BatterySnap], IMU stillness/flatness, ambient light, and [AlarmManager.nextAlarmClock].
- * Outputs are the desired charge mode and a human-readable reason — the [SysfsChargingController] applies them.
+ * Inputs come from [BatterySnap], IMU stillness/flatness, ambient light, ADB/USB state,
+ * and [AlarmManager.nextAlarmClock]. Outputs are the desired charge mode and a
+ * human-readable reason — the [SysfsChargingController] applies them.
+ *
+ * Precedence: UNPLUGGED → LOW_BATTERY_FLOOR → MANUAL_BYPASS → USB_DEBUG_BYPASS →
+ * THERMAL → PRE_ALARM → NIGHT_CAP → ALLOW.
  */
 enum class ChargeMode { ALLOW, SUSPEND, THROTTLE }
 
@@ -12,6 +16,8 @@ enum class ChargeReason {
     NONE,
     UNPLUGGED,
     LOW_BATTERY_FLOOR,
+    MANUAL_BYPASS,
+    USB_DEBUG_BYPASS,
     THERMAL,
     NIGHT_CAP,
     PRE_ALARM,
@@ -27,6 +33,8 @@ data class ChargeConfig(
     val preAlarmMinutes: Int = 30,
     val lowBatteryFloor: Int = 20,
     val darkLuxMax: Float = 5f,
+    val usbDebugBypassEnabled: Boolean = false,
+    val manualBypassEnabled: Boolean = false,
 )
 
 data class ChargeSense(
@@ -41,6 +49,10 @@ data class ChargeSense(
     val lux: Float,
     /** Milliseconds until the next alarm clock, or null if none. */
     val msToAlarm: Long?,
+    /** True when [BatteryManager.EXTRA_PLUGGED] includes USB. */
+    val pluggedUsb: Boolean = false,
+    /** True when USB debugging (ADB) is enabled in system settings. */
+    val adbEnabled: Boolean = false,
 )
 
 data class ChargeDecision(
@@ -80,6 +92,16 @@ class ChargePolicy(var config: ChargeConfig = ChargeConfig()) {
         val preAlarm = s.msToAlarm != null && s.msToAlarm in 0..(config.preAlarmMinutes * 60_000L)
         val dark = !s.lux.isNaN() && s.lux < config.darkLuxMax
         val nightScene = s.flat && s.still && dark
+
+        // Manual immediate bypass: user asked to stay on bypass power whenever plugged.
+        if (config.manualBypassEnabled) {
+            return ChargeDecision(ChargeMode.SUSPEND, ChargeReason.MANUAL_BYPASS, nightScene, false, preAlarm)
+        }
+
+        // USB debugging auto-bypass: USB cable + ADB on → suspend charging (bypass supply).
+        if (config.usbDebugBypassEnabled && s.pluggedUsb && s.adbEnabled) {
+            return ChargeDecision(ChargeMode.SUSPEND, ChargeReason.USB_DEBUG_BYPASS, nightScene, false, preAlarm)
+        }
 
         // Thermal hysteresis.
         if (s.tempC >= config.thermalLimitC) thermalHold = true

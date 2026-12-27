@@ -15,7 +15,9 @@ class ChargePolicyTest {
         still: Boolean = false,
         lux: Float = 100f,
         msToAlarm: Long? = null,
-    ) = ChargeSense(plugged, level, tempC, flat, still, lux, msToAlarm)
+        pluggedUsb: Boolean = false,
+        adbEnabled: Boolean = false,
+    ) = ChargeSense(plugged, level, tempC, flat, still, lux, msToAlarm, pluggedUsb, adbEnabled)
 
     @Test fun disabledAlwaysAllows() {
         val p = ChargePolicy(ChargeConfig(enabled = false))
@@ -108,5 +110,114 @@ class ChargePolicyTest {
         p.reset()
         assertFalse(p.thermalHold)
         assertFalse(p.nightHold)
+    }
+
+    // ---------- USB debugging auto-bypass ----------
+
+    @Test fun usbDebugBypassActiveOnUsbAndAdb() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true))
+        val d = p.decide(sense(pluggedUsb = true, adbEnabled = true, level = 55, tempC = 30f))
+        assertEquals(ChargeMode.SUSPEND, d.mode)
+        assertEquals(ChargeReason.USB_DEBUG_BYPASS, d.reason)
+    }
+
+    @Test fun usbDebugBypassInactiveOnAc() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true))
+        val d = p.decide(sense(pluggedUsb = false, adbEnabled = true, level = 55))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.NONE, d.reason)
+    }
+
+    @Test fun usbDebugBypassInactiveWhenAdbOff() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true))
+        val d = p.decide(sense(pluggedUsb = true, adbEnabled = false, level = 55))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.NONE, d.reason)
+    }
+
+    @Test fun usbDebugBypassOverriddenByLowBatteryFloor() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true, lowBatteryFloor = 20))
+        val d = p.decide(sense(pluggedUsb = true, adbEnabled = true, level = 18))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.LOW_BATTERY_FLOOR, d.reason)
+    }
+
+    @Test fun usbDebugBypassOverriddenByUnplugged() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true))
+        val d = p.decide(sense(plugged = false, pluggedUsb = true, adbEnabled = true, level = 55))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.UNPLUGGED, d.reason)
+    }
+
+    @Test fun usbDebugBypassBeatsThermalAndNight() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, usbDebugBypassEnabled = true))
+        val d = p.decide(
+            sense(
+                pluggedUsb = true,
+                adbEnabled = true,
+                tempC = 42f,
+                level = 90,
+                flat = true,
+                still = true,
+                lux = 0f,
+            ),
+        )
+        assertEquals(ChargeReason.USB_DEBUG_BYPASS, d.reason)
+        assertEquals(ChargeMode.SUSPEND, d.mode)
+    }
+
+    // ---------- Manual immediate bypass ----------
+
+    @Test fun manualBypassActiveWhenPlugged() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, manualBypassEnabled = true))
+        val d = p.decide(sense(level = 60, tempC = 30f))
+        assertEquals(ChargeMode.SUSPEND, d.mode)
+        assertEquals(ChargeReason.MANUAL_BYPASS, d.reason)
+    }
+
+    @Test fun manualBypassOverriddenByLowBatteryFloor() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, manualBypassEnabled = true, lowBatteryFloor = 20))
+        val d = p.decide(sense(level = 15, tempC = 42f))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.LOW_BATTERY_FLOOR, d.reason)
+    }
+
+    @Test fun manualBypassOverriddenByUnplugged() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, manualBypassEnabled = true))
+        val d = p.decide(sense(plugged = false, level = 60))
+        assertEquals(ChargeMode.ALLOW, d.mode)
+        assertEquals(ChargeReason.UNPLUGGED, d.reason)
+    }
+
+    @Test fun manualBypassPrecedenceOverThermalPreAlarmNightAndUsb() {
+        val p = ChargePolicy(
+            ChargeConfig(
+                enabled = true,
+                manualBypassEnabled = true,
+                usbDebugBypassEnabled = true,
+                nightCapEnabled = true,
+            ),
+        )
+        val d = p.decide(
+            sense(
+                pluggedUsb = true,
+                adbEnabled = true,
+                tempC = 42f,
+                level = 90,
+                flat = true,
+                still = true,
+                lux = 0f,
+                msToAlarm = 5 * 60_000L,
+            ),
+        )
+        assertEquals(ChargeReason.MANUAL_BYPASS, d.reason)
+        assertEquals(ChargeMode.SUSPEND, d.mode)
+    }
+
+    @Test fun manualBypassInactiveWhenToggleOff() {
+        val p = ChargePolicy(ChargeConfig(enabled = true, manualBypassEnabled = false))
+        val d = p.decide(sense(level = 60))
+        assertEquals(ChargeReason.NONE, d.reason)
+        assertEquals(ChargeMode.ALLOW, d.mode)
     }
 }
