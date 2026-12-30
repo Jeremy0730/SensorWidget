@@ -130,6 +130,8 @@
     <string name="bg_coloros_hint">ColorOS: allow 自启动 (auto-start), 关联启动 (associated start), and set battery usage to Unrestricted. Otherwise charging bypass and screen-off gestures will not survive reboot or lock.</string>
     <string name="bg_open_autostart">Open auto-start settings</string>
     <string name="bg_open_app_details">Open app details</string>
+    <string name="bg_coloros_manual_path">Manual path: Settings → Apps → Auto-start management (or App launch management) → allow Auto-start and Associated start for this app. Also set battery usage to Unrestricted.</string>
+    <string name="bg_coloros_open_failed">Could not open the system page automatically. Follow the path below:</string>
     <string name="charge_boot_persist_hint">On rooted phones a KernelSU/Magisk boot script re-applies bypass after reboot (before the app starts).</string>
     <string name="gesture_lock_hint">If the torch stops working after the screen locks, keep this notification running and allow background activity in system settings.</string>
     <string name="about">About</string>

@@ -1,5 +1,6 @@
 package com.lonny.sensorwidget
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -12,6 +13,9 @@ import kotlinx.coroutines.withContext
  * Safety: the script only writes the pause value when a charger is online and capacity is
  * above [MIN_LEVEL], tries to start [ChargeService], and re-enables charging if the app
  * never takes over within [SAFETY_LOOPS] × 2s.
+ *
+ * [reconcileFromPrefs] must run on every [ChargeService] start / boot so a leftover
+ * unsafe 1.0.17 script is rewritten or deleted even before bypass takes effect.
  */
 object ChargeBootPersist {
     private const val DIR = "/data/adb/sensorwidget"
@@ -60,6 +64,11 @@ object ChargeBootPersist {
             }
         }
     }
+
+    /** Whether current prefs warrant a boot-time pause script (manual / USB bypass). */
+    fun wantsBootPersist(ctx: Context): Boolean =
+        ChargePrefs.enabled(ctx) &&
+            (ChargePrefs.manualBypass(ctx) || ChargePrefs.usbDebugBypass(ctx))
 
     /** Pure script body — unit-tested for safety checks. */
     fun buildScript(
@@ -154,6 +163,26 @@ object ChargeBootPersist {
         fi
     """.trimIndent() + "\n"
 
+    /**
+     * Rewrite or delete the boot script to match [ChargePrefs] **now**.
+     * Call on every ChargeService start and from [BootReceiver] so an old 1.0.17
+     * script cannot linger until bypass happens to take effect.
+     */
+    suspend fun reconcileFromPrefs(ctx: Context, ctrl: SysfsChargingController? = null): Unit =
+        withContext(Dispatchers.IO + NonCancellable) {
+            if (!RootHelper.probe()) return@withContext
+            if (!wantsBootPersist(ctx)) {
+                clearUnlocked()
+                return@withContext
+            }
+            val state = resolveState(ctx, ctrl) ?: run {
+                // Prefs want persist but we have no node — still wipe the unsafe legacy script.
+                clearUnlocked()
+                return@withContext
+            }
+            installUnlocked(state)
+        }
+
     /** Install or refresh the boot script for a desired pause value (with allow fallback). */
     suspend fun sync(ctrl: SysfsChargingController, suspended: Boolean): Unit =
         withContext(Dispatchers.IO) {
@@ -162,12 +191,7 @@ object ChargeBootPersist {
             if (!RootHelper.probe()) return@withContext
             val pause = ctrl.valueFor(true) ?: return@withContext
             val allow = ctrl.allowChargingValue() ?: return@withContext
-            val state = StateFile(n.path, pause, allow).encode()
-            val shell = RootHelper.shell
-            shell.exec("mkdir -p '$DIR' /data/adb/service.d")
-            writeFile(shell, STATE, state)
-            writeFile(shell, SCRIPT, buildScript())
-            shell.exec("chmod 755 '$SCRIPT' '$DIR' 2>/dev/null; chmod 644 '$STATE' 2>/dev/null")
+            installUnlocked(StateFile(n.path, pause, allow))
         }
 
     /**
@@ -176,8 +200,47 @@ object ChargeBootPersist {
      */
     suspend fun clear(): Unit = withContext(Dispatchers.IO + NonCancellable) {
         if (!RootHelper.probe()) return@withContext
+        clearUnlocked()
+    }
+
+    private fun resolveState(ctx: Context, ctrl: SysfsChargingController?): StateFile? {
+        val c = ctrl ?: SysfsChargingController()
+        if (c.node == null) {
+            // Prefer metadata already held by ChargeService / recovery prefs, then live probe.
+            c.recoverIfNeeded(ctx)
+            if (c.node == null) c.probe()
+        }
+        val n = c.node
+        if (n != null) {
+            val pause = SysfsChargingController.pauseValue(n.kind, n.polarity)
+            val allow = SysfsChargingController.allowValue(n.kind, n.polarity)
+            return StateFile(n.path, pause, allow)
+        }
+        // Fall back to whatever path a previous install left behind (upgrade path).
+        val existing = readStateUnlocked() ?: return null
+        return existing.copy(
+            pauseValue = existing.pauseValue,
+            allowValue = existing.allowValue.ifBlank { "1" },
+            minLevel = MIN_LEVEL,
+            pkg = PKG,
+        )
+    }
+
+    private fun installUnlocked(state: StateFile) {
+        val shell = RootHelper.shell
+        shell.exec("mkdir -p '$DIR' /data/adb/service.d")
+        writeFile(shell, STATE, state.encode())
+        writeFile(shell, SCRIPT, buildScript())
+        shell.exec("chmod 755 '$SCRIPT' '$DIR' 2>/dev/null; chmod 644 '$STATE' 2>/dev/null")
+    }
+
+    private fun clearUnlocked() {
         RootHelper.shell.exec("rm -f '$SCRIPT' '$STATE' 2>/dev/null; rmdir '$DIR' 2>/dev/null")
-        Unit
+    }
+
+    private fun readStateUnlocked(): StateFile? {
+        val out = RootHelper.shell.exec("cat '$STATE' 2>/dev/null") ?: return null
+        return StateFile.parse(out)
     }
 
     private fun writeFile(shell: RootShell, path: String, content: String) {

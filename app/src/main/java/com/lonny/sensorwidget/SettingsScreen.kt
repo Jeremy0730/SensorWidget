@@ -47,7 +47,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingRow(icon: ImageVector, title: String, subtitle: String? = null, trailing: @Composable () -> Unit = {}) {
@@ -203,6 +206,9 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.bg_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (OemBackground.isColorOsFamily()) {
+                val scope = rememberCoroutineScope()
+                var showManual by remember { mutableStateOf(false) }
+                var opening by remember { mutableStateOf(false) }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     stringResource(R.string.bg_coloros_hint),
@@ -210,16 +216,39 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
-                // OEM-only targets (no app-details duplicate — that button is always below).
-                val targets = remember(resumeTick) {
-                    OemBackground.autostartTargets(ctx).filterNot { OemBackground.isAppDetailsTarget(it) }
-                }
-                targets.take(2).forEach { t ->
-                    OutlinedButton(
-                        onClick = { OemBackground.open(ctx, t) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(t.titleRes)) }
+                OutlinedButton(
+                    onClick = {
+                        if (opening) return@OutlinedButton
+                        opening = true
+                        scope.launch {
+                            val res = OemBackground.openAutostart(ctx)
+                            showManual = !res.ok || res.showManualHint
+                            opening = false
+                        }
+                    },
+                    enabled = !opening,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.bg_open_autostart)) }
+                if (showManual) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(R.string.bg_coloros_open_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        stringResource(OemBackground.manualAutostartPathRes()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
                     Spacer(Modifier.height(6.dp))
+                    Text(
+                        stringResource(OemBackground.manualAutostartPathRes()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(Modifier.height(10.dp))
