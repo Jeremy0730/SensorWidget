@@ -133,4 +133,54 @@ class SysfsChargingControllerTest {
         assertTrue(c.ensure(wantSuspended = true))
         assertEquals(writesBefore, sh.writes.size)
     }
+
+    @Test fun probeWhilePausedDoesNotRecordPauseAsOriginal() {
+        val sh = FakeShell()
+        // Boot script already wrote pause before the app started.
+        sh.files["/sys/class/oplus_chg/battery/mmi_charging_enable"] = "0"
+        val c = SysfsChargingController(sh)
+        val n = c.probe()
+        assertNotNull(n)
+        assertEquals("1", n!!.original)
+        c.applySuspend() // no-op write of 0
+        assertTrue(c.restoreOriginal())
+        assertEquals("1", sh.files[n.path])
+    }
+
+    @Test fun restoreNeverWritesPoisonedPauseOriginal() {
+        val sh = FakeShell()
+        sh.files["/node"] = "1"
+        val c = SysfsChargingController(sh, listOf(
+            SysfsChargingController.Candidate("/node", SysfsPolarity("1", "0"), SysfsNode.Kind.ENABLE),
+        ))
+        c.probe()
+        // Simulate a poisoned original (older bug / prefs).
+        val poisoned = c.node!!.copy(original = "0")
+        // Force via suspend capture path: re-read while already paused.
+        sh.files["/node"] = "0"
+        val c2 = SysfsChargingController(sh, listOf(
+            SysfsChargingController.Candidate("/node", SysfsPolarity("1", "0"), SysfsNode.Kind.ENABLE),
+        ))
+        c2.probe()
+        assertEquals("1", c2.node!!.original)
+        assertTrue(c2.restoreOriginal())
+        assertEquals("1", sh.files["/node"])
+        // sanitizeOriginal unit check
+        assertEquals("1", SysfsChargingController.sanitizeOriginal("0", poisoned))
+        assertEquals("1", SysfsChargingController.sanitizeOriginal(null, poisoned))
+    }
+
+    @Test fun applySuspendSanitizesPausedLiveValueAsOriginal() {
+        val sh = FakeShell()
+        sh.files["/node"] = "0" // already paused
+        val c = SysfsChargingController(sh, listOf(
+            SysfsChargingController.Candidate("/node", SysfsPolarity("1", "0"), SysfsNode.Kind.ENABLE),
+        ))
+        // Probe already sanitizes; also verify applySuspend path when mutated=false after manual node set.
+        assertNotNull(c.probe())
+        assertEquals("1", c.node!!.original)
+        assertTrue(c.applySuspend())
+        assertTrue(c.restoreOriginal())
+        assertEquals("1", sh.files["/node"])
+    }
 }
