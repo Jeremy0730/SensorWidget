@@ -213,6 +213,8 @@ class ChargeService : Service(), SensorEventListener {
                 if (ctrl.node == null) ctrl.probe()
                 ctrl.saveRecovery(this@ChargeService)
             }
+            // Always rewrite/delete service.d to match prefs (kills leftover 1.0.17 scripts).
+            ChargeBootPersist.reconcileFromPrefs(this@ChargeService, ctrl)
             publish()
             tickOnce(forceRewrite = true)
         }
@@ -249,6 +251,9 @@ class ChargeService : Service(), SensorEventListener {
             restoreCharging("disabled")
             scope.launch { withContext(NonCancellable) { ChargeBootPersist.clear() } }
             policy.reset()
+        } else {
+            // Prefs may have changed (e.g. toggled manual bypass) — refresh boot script.
+            scope.launch { ChargeBootPersist.reconcileFromPrefs(this@ChargeService, ctrl) }
         }
         publish()
     }

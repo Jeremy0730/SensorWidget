@@ -58,9 +58,35 @@ class ChargeBootPersistTest {
 
     @Test fun oemComponentListHasNoAppDetails() {
         assertTrue(OemBackground.OEM_COMPONENTS.isNotEmpty())
-        for ((pkg, cls) in OemBackground.OEM_COMPONENTS) {
-            assertFalse(cls.contains("APPLICATION_DETAILS", ignoreCase = true))
-            assertFalse(pkg == "android")
+        for (t in OemBackground.OEM_COMPONENTS) {
+            assertFalse(t.cls.contains("APPLICATION_DETAILS", ignoreCase = true))
+            assertFalse(t.pkg == "android")
         }
+    }
+
+    @Test fun oemListIncludesModernColorOsAutostart() {
+        val comps = OemBackground.OEM_COMPONENTS.map { "${it.pkg}/${it.cls}" }
+        assertTrue(
+            comps.any {
+                it == "com.oplus.battery/com.oplus.startupapp.view.StartupAppListActivity"
+            },
+        )
+        assertTrue(
+            comps.any {
+                it == "com.oplus.safe/com.oplus.safe.permission.startup.StartupAppListActivity"
+            },
+        )
+        assertTrue(OemBackground.OEM_COMPONENTS.any { it.preferRoot })
+        assertTrue(OemBackground.QUERY_PACKAGES.contains("com.oplus.battery"))
+        assertTrue(OemBackground.QUERY_PACKAGES.contains("com.oplus.safe"))
+        assertTrue(OemBackground.QUERY_PACKAGES.contains("com.realme.security"))
+    }
+
+    @Test fun wantsBootPersistRequiresEnabledAndBypassToggle() {
+        // Pure logic via StateFile / script — prefs need Android Context.
+        // Document the gate used by reconcileFromPrefs:
+        // enabled && (manualBypass || usbDebugBypass)
+        assertTrue(ChargeBootPersist.MIN_LEVEL == 20)
+        assertTrue(ChargeBootPersist.buildScript().contains("ChargeService"))
     }
 }

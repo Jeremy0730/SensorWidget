@@ -40,8 +40,10 @@
         <package android:name="com.oplus.safecenter" />
         <package android:name="com.coloros.safecenter" />
         <package android:name="com.oppo.safe" />
+        <package android:name="com.oplus.safe" />
         <package android:name="com.oplus.battery" />
         <package android:name="com.coloros.oppoguardelf" />
+        <package android:name="com.realme.security" />
     </queries>
 
     <application
