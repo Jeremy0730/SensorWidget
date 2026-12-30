@@ -212,6 +212,14 @@ private fun GestureScreen(onBack: () -> Unit) {
                         onCheckedChange = { on -> updateSettings(settings.copy(enabled = on)) },
                     )
                 }
+                if (settings.enabled) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(R.string.gesture_lock_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
 
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))

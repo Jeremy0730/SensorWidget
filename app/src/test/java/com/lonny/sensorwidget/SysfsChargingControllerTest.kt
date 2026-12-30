@@ -103,4 +103,34 @@ class SysfsChargingControllerTest {
         c.applyAllow()
         assertEquals("0", sh.files["/sys/class/power_supply/battery/charge_control_limit"])
     }
+
+    @Test fun ensureReappliesWhenDriverResetsNode() {
+        val sh = FakeShell()
+        sh.files["/sys/class/oplus_chg/battery/mmi_charging_enable"] = "1"
+        val c = SysfsChargingController(sh)
+        assertNotNull(c.probe())
+        assertTrue(c.ensure(wantSuspended = true))
+        assertEquals("0", sh.files["/sys/class/oplus_chg/battery/mmi_charging_enable"])
+        assertTrue(c.matchesDesired(wantSuspended = true))
+        // Charger driver rewrites the node behind our back (boot / PD renegotiation).
+        sh.files["/sys/class/oplus_chg/battery/mmi_charging_enable"] = "1"
+        assertFalse(c.matchesDesired(wantSuspended = true))
+        val writesBefore = sh.writes.size
+        assertTrue(c.ensure(wantSuspended = true))
+        assertTrue(sh.writes.size > writesBefore)
+        assertEquals("0", sh.files["/sys/class/oplus_chg/battery/mmi_charging_enable"])
+    }
+
+    @Test fun ensureIsNoopWhenAlreadyMatching() {
+        val sh = FakeShell()
+        sh.files["/node"] = "0"
+        val c = SysfsChargingController(sh, listOf(
+            SysfsChargingController.Candidate("/node", SysfsPolarity("1", "0"), SysfsNode.Kind.ENABLE),
+        ))
+        c.probe()
+        c.applySuspend()
+        val writesBefore = sh.writes.size
+        assertTrue(c.ensure(wantSuspended = true))
+        assertEquals(writesBefore, sh.writes.size)
+    }
 }

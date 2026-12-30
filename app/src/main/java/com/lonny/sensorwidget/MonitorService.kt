@@ -77,7 +77,8 @@ class MonitorService : Service(), SensorEventListener {
         registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
         CarState.observe(this) // auto-start the speed monitor when Android Auto connects
         park.sync()
-        // Crash recovery for Root helpers and charging sysfs mutations.
+        // Crash recovery for Root helpers. Charging sysfs is only restored when smart
+        // charging is OFF — if it is ON, starting ChargeService must not briefly undo bypass.
         Thread {
             kotlinx.coroutines.runBlocking {
                 RootHelper.recoverIfNeeded(this@MonitorService)

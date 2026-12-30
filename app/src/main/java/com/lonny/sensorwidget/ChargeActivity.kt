@@ -148,6 +148,14 @@ private fun ChargeScreen(modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.error,
                 )
             }
+            if (enabled && rooted == true) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(R.string.charge_boot_persist_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(4.dp))
             SettingRow(
                 Icons.Rounded.Power,

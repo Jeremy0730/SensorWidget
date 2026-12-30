@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.wifi.SupplicantState
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.telephony.CellInfo
 import android.telephony.CellSignalStrength
 import android.telephony.CellSignalStrengthCdma
@@ -64,23 +65,75 @@ data class WifiSig(
 /**
  * Signal strength needs no permission. READ_PHONE_STATE is only used to list both SIMs of a dual-SIM phone
  * (and their carrier names); without it the default data SIM is shown. The Wi-Fi name needs location access.
+ *
+ * Subscription list is cached: ColorOS logs
+ * `TelephonyPermissions: reportAccessDeniedToReadIdentifiers … getActiveSubscriptionInfoList`
+ * on every denied call, and the dashboard used to hit that every 2s.
  */
 object SignalReader {
     private const val NA = CellInfo.UNAVAILABLE
+    private const val SUB_CACHE_MS = 60_000L
 
-    fun phoneGranted(ctx: Context) = ctx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+    @Volatile private var cachedTargets: List<Pair<String, Int>>? = null
+    @Volatile private var cachedAtElapsed = 0L
+    @Volatile private var subListDenied = false
+
+    fun phoneGranted(ctx: Context) =
+        ctx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+
+    fun clearSubscriptionCache() {
+        cachedTargets = null
+        cachedAtElapsed = 0L
+        subListDenied = false
+    }
 
     @SuppressLint("MissingPermission")
     fun cells(ctx: Context): List<CellSig> {
         if (Build.VERSION.SDK_INT < 28) return emptyList()
         val tm = ctx.getSystemService(TelephonyManager::class.java) ?: return emptyList()
-        val targets: List<Pair<String, TelephonyManager>> = runCatching {
-            if (!phoneGranted(ctx)) null
-            else ctx.getSystemService(SubscriptionManager::class.java).activeSubscriptionInfoList
-                ?.sortedBy { it.simSlotIndex }
-                ?.map { "SIM ${it.simSlotIndex + 1} · ${it.carrierName}" to tm.createForSubscriptionId(it.subscriptionId) }
-        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: listOf((tm.networkOperatorName.ifBlank { "SIM" }) to tm)
-        return targets.mapNotNull { (name, t) -> runCatching { t.signalStrength }.getOrNull()?.let { describe(name, it) } }
+        return resolveTargets(ctx, tm).mapNotNull { (name, subId) ->
+            val t = if (subId == Int.MIN_VALUE) tm else runCatching { tm.createForSubscriptionId(subId) }.getOrElse { tm }
+            runCatching { t.signalStrength }.getOrNull()?.let { describe(name, it) }
+        }
+    }
+
+    /**
+     * Resolve SIM labels + subscription ids. Never calls
+     * [SubscriptionManager.getActiveSubscriptionInfoList] without READ_PHONE_STATE,
+     * and after a denial caches the fallback so we do not spam logcat every poll.
+     */
+    @SuppressLint("MissingPermission")
+    private fun resolveTargets(ctx: Context, tm: TelephonyManager): List<Pair<String, Int>> {
+        val fallback = listOf((tm.networkOperatorName.ifBlank { "SIM" }) to Int.MIN_VALUE)
+        if (!phoneGranted(ctx) || subListDenied) return fallback
+
+        val now = SystemClock.elapsedRealtime()
+        val hit = cachedTargets
+        if (hit != null && now - cachedAtElapsed < SUB_CACHE_MS) return hit
+
+        val listed = runCatching {
+            val sm = ctx.getSystemService(SubscriptionManager::class.java) ?: return@runCatching null
+            // AOSP returns null when access is denied (and logs reportAccessDeniedToReadIdentifiers).
+            // An empty list means "no SIMs", which is fine to cache.
+            val list = sm.activeSubscriptionInfoList
+            if (list == null) {
+                subListDenied = true
+                null
+            } else {
+                list.sortedBy { it.simSlotIndex }.map { info ->
+                    val label = "SIM ${info.simSlotIndex + 1} · ${info.carrierName}"
+                    label to info.subscriptionId
+                }
+            }
+        }.getOrElse {
+            subListDenied = true
+            null
+        }
+
+        val targets = listed?.takeIf { it.isNotEmpty() } ?: fallback
+        cachedTargets = targets
+        cachedAtElapsed = now
+        return targets
     }
 
     private fun describe(name: String, ss: SignalStrength): CellSig? {
@@ -151,6 +204,8 @@ fun SignalSection(key: Any, requestPhone: () -> Unit) {
     var cells by remember { mutableStateOf<List<CellSig>>(emptyList()) }
     var wifi by remember { mutableStateOf<WifiSig?>(null) }
     LaunchedEffect(key) {
+        // Permission just granted → allow a fresh subscription-list attempt.
+        SignalReader.clearSubscriptionCache()
         while (true) {
             withContext(Dispatchers.Default) { SignalReader.cells(ctx) to SignalReader.wifi(ctx) }.let { (c, w) -> cells = c; wifi = w }
             delay(2000)

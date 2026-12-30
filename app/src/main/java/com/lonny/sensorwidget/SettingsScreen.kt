@@ -202,6 +202,23 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
             }
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.bg_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (OemBackground.isColorOsFamily()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    stringResource(R.string.bg_coloros_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                val targets = remember(resumeTick) { OemBackground.autostartTargets(ctx) }
+                targets.take(2).forEach { t ->
+                    OutlinedButton(
+                        onClick = { OemBackground.open(ctx, t) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(t.titleRes)) }
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = {
                 ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
