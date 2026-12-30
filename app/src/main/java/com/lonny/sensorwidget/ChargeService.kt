@@ -121,7 +121,9 @@ class ChargeService : Service(), SensorEventListener {
 
     private val tick = object : Runnable {
         override fun run() {
-            tickOnce()
+            // Periodic ensure(): charger firmware on ColorOS/Oplus often rewrites the
+            // sysfs node after PD negotiation; without re-check, bypass silently dies.
+            tickOnce(forceRewrite = false)
             handler.postDelayed(this, 5_000)
         }
     }
@@ -130,10 +132,27 @@ class ChargeService : Service(), SensorEventListener {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
                 Intent.ACTION_POWER_DISCONNECTED -> {
-                    restoreCharging("unplug")
+                    // Charger gone: release suspend so the next plug starts clean,
+                    // but keep recovery/boot-persist metadata when the feature stays on.
+                    if (ctrl.node != null) {
+                        runBlocking(Dispatchers.IO) {
+                            ctrl.applyAllow()
+                            if (policy.config.enabled) ctrl.saveRecovery(this@ChargeService)
+                            else {
+                                ctrl.restoreOriginal()
+                                ctrl.clearRecovery(this@ChargeService)
+                                ChargeBootPersist.clear()
+                            }
+                        }
+                        log("restore (unplug)")
+                    }
+                    lastMode = ChargeMode.ALLOW
                     tickOnce()
                 }
-                Intent.ACTION_POWER_CONNECTED,
+                Intent.ACTION_POWER_CONNECTED -> {
+                    // OEM charger drivers often reset sysfs on plug — force re-ensure.
+                    tickOnce(forceRewrite = true)
+                }
                 Intent.ACTION_BATTERY_CHANGED -> tickOnce()
             }
         }
@@ -146,6 +165,8 @@ class ChargeService : Service(), SensorEventListener {
         sm = getSystemService(SensorManager::class.java)
         scope.launch {
             RootHelper.recoverIfNeeded(this@ChargeService)
+            // When smart charging is enabled, recoverIfNeeded only reloads node metadata
+            // (does NOT restore charging). When disabled, it restores a crashed suspend.
             ctrl.recoverIfNeeded(this@ChargeService)
             rooted = RootHelper.probe()
             publish()
@@ -187,11 +208,11 @@ class ChargeService : Service(), SensorEventListener {
         scope.launch {
             rooted = RootHelper.probe()
             if (rooted == true && policy.config.enabled) {
-                ctrl.probe()
+                if (ctrl.node == null) ctrl.probe()
                 ctrl.saveRecovery(this@ChargeService)
             }
             publish()
-            tickOnce()
+            tickOnce(forceRewrite = true)
         }
         handler.post(tick)
         log("started")
@@ -202,6 +223,7 @@ class ChargeService : Service(), SensorEventListener {
         handler.removeCallbacks(tick)
         sm.unregisterListener(this)
         restoreCharging("stop")
+        scope.launch { ChargeBootPersist.clear() }
         policy.reset()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         state.value = ChargeState(rooted = rooted)
@@ -222,12 +244,13 @@ class ChargeService : Service(), SensorEventListener {
         )
         if (!policy.config.enabled) {
             restoreCharging("disabled")
+            scope.launch { ChargeBootPersist.clear() }
             policy.reset()
         }
         publish()
     }
 
-    private fun tickOnce() {
+    private fun tickOnce(forceRewrite: Boolean = false) {
         val bat = BatteryReader.read(this)
         val now = SystemClock.elapsedRealtime()
         val flat = abs(gz) > 8.5f && abs(gx) < 2.5f && abs(gy) < 2.5f
@@ -247,7 +270,7 @@ class ChargeService : Service(), SensorEventListener {
             adbEnabled = adb,
         )
         val d = policy.decide(sense)
-        applyDecision(d)
+        applyDecision(d, forceRewrite = forceRewrite)
         publish(
             temp = bat.tempC, level = bat.level, current = bat.currentMa,
             plugged = bat.plugged != 0, pluggedUsb = usb, plugSource = bat.plugged,
@@ -255,27 +278,43 @@ class ChargeService : Service(), SensorEventListener {
         )
     }
 
-    private fun applyDecision(d: ChargeDecision) {
-        val canWrite = rooted == true && policy.config.enabled && ctrl.node != null
-        if (!canWrite) {
+    private fun applyDecision(d: ChargeDecision, forceRewrite: Boolean = false) {
+        val wantRoot = rooted == true && policy.config.enabled
+        if (!wantRoot) {
+            // Do not latch lastMode when we could not write — otherwise a later successful
+            // probe skips ensure() because lastMode already matches the decision.
+            return
+        }
+        if (ctrl.node == null && ctrl.probe() == null) return
+
+        val wantSuspend = d.mode == ChargeMode.SUSPEND || d.mode == ChargeMode.THROTTLE
+        val needsWrite = forceRewrite ||
+            lastMode != d.mode ||
+            ctrl.suspended != wantSuspend ||
+            !ctrl.matchesDesired(wantSuspend)
+
+        if (!needsWrite) {
             lastMode = d.mode
             return
         }
-        when (d.mode) {
-            ChargeMode.ALLOW -> if (lastMode != ChargeMode.ALLOW || ctrl.suspended) {
-                if (ctrl.applyAllow()) {
-                    log("resume (${d.reason.name.lowercase()})")
-                    ctrl.saveRecovery(this)
+
+        val ok = ctrl.ensure(wantSuspend)
+        if (ok) {
+            log(if (wantSuspend) "suspend (${d.reason.name.lowercase()})" else "resume (${d.reason.name.lowercase()})")
+            ctrl.saveRecovery(this)
+            scope.launch {
+                when {
+                    !policy.config.enabled -> ChargeBootPersist.clear()
+                    // Persist suspend across reboot so KernelSU service.d can re-apply before the app starts.
+                    wantSuspend -> ChargeBootPersist.sync(ctrl, suspended = true)
+                    // Unplugged / floor while manual/USB bypass stays on: keep the last suspend payload.
+                    policy.config.manualBypassEnabled || policy.config.usbDebugBypassEnabled -> Unit
+                    // Thermal/night-only: do not leave a stale boot-time suspend.
+                    else -> ChargeBootPersist.clear()
                 }
             }
-            ChargeMode.SUSPEND, ChargeMode.THROTTLE -> if (lastMode == ChargeMode.ALLOW || !ctrl.suspended) {
-                if (ctrl.applySuspend()) {
-                    log("suspend (${d.reason.name.lowercase()})")
-                    ctrl.saveRecovery(this)
-                }
-            }
+            lastMode = d.mode
         }
-        lastMode = d.mode
     }
 
     private fun restoreCharging(why: String) {

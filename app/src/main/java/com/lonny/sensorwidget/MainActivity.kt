@@ -98,6 +98,9 @@ class MainActivity : LocalizedActivity() {
     @Suppress("DEPRECATION")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (permissions.contains(Manifest.permission.READ_PHONE_STATE)) {
+            SignalReader.clearSubscriptionCache()
+        }
         MonitorService.start(this, reload = true)
         GestureTriggerService.syncWithPrefs(this)
         resumeTick.intValue++

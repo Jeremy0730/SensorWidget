@@ -70,7 +70,6 @@ class GestureTriggerService : Service(), SensorEventListener {
         private const val STAGE1_BATCH_US = 200_000 // 200 ms hardware FIFO batch
         private const val STAGE2_PERIOD_US = 10_000 // 100 Hz
         private const val BURST_DURATION_MS = 2200L
-        private const val WAKELOCK_TIMEOUT_MS = 2800L
         private const val TYPE_OPLUS_CHOP = 33171085
         private const val TAG = "GestureTrigger"
 
@@ -172,6 +171,7 @@ class GestureTriggerService : Service(), SensorEventListener {
     private var chopHwSensor: Sensor? = null
     private var chopHwRegistered = false
     private var lastChopHandledAtMs = 0L
+    private var lastAccelEventAtMs = 0L
 
     private val sigMotionListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
@@ -180,6 +180,29 @@ class GestureTriggerService : Service(), SensorEventListener {
                 enterStage2Burst()
             }
             scheduleSigMotionIfIdle()
+        }
+    }
+
+    /** ColorOS often drops non-wakeup sensor registrations after SCREEN_OFF; re-bind. */
+    private val screenOffResyncRunnable = Runnable {
+        if (!shouldListenNow()) return@Runnable
+        Log.i(TAG, "screen-off resync sensors stage=$stage")
+        enterStage1Watch()
+    }
+
+    /** If no accel sample arrives while screen-off, the OEM suspended the listener. */
+    private val sensorWatchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!shouldListenNow() || engine.isPocketGated) {
+                mainHandler.postDelayed(this, 8_000L)
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (lastAccelEventAtMs != 0L && now - lastAccelEventAtMs > 12_000L && stage == 1) {
+                Log.w(TAG, "accel watchdog: no samples for ${now - lastAccelEventAtMs}ms — re-register")
+                enterStage1Watch()
+            }
+            mainHandler.postDelayed(this, 8_000L)
         }
     }
 
@@ -208,11 +231,16 @@ class GestureTriggerService : Service(), SensorEventListener {
             when (intent.action) {
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
+                    mainHandler.removeCallbacks(screenOffResyncRunnable)
                     syncSensorMode()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
                     syncSensorMode()
+                    // ColorOS may tear down listeners right as the screen turns off.
+                    mainHandler.removeCallbacks(screenOffResyncRunnable)
+                    mainHandler.postDelayed(screenOffResyncRunnable, 400L)
+                    mainHandler.postDelayed(screenOffResyncRunnable, 2_000L)
                 }
             }
         }
@@ -247,6 +275,7 @@ class GestureTriggerService : Service(), SensorEventListener {
             addAction(Intent.ACTION_SCREEN_OFF)
         }
         registerReceiver(screenReceiver, filter)
+        mainHandler.post(sensorWatchdogRunnable)
 
         reloadSettings()
     }
@@ -409,9 +438,12 @@ class GestureTriggerService : Service(), SensorEventListener {
         publishState(GestureServiceMode.CALIBRATING)
     }
 
-    private fun accelSensor(): Sensor? =
-        sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, true)
-            ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    private fun accelSensor(): Sensor? {
+        // Prefer wake-up accel whenever we listen screen-off so Doze delivers motion.
+        val wake = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, true)
+        if (!screenInteractive && wake != null) return wake
+        return wake ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    }
 
     private fun proximitySensor(): Sensor? =
         sm.getDefaultSensor(Sensor.TYPE_PROXIMITY, true)
@@ -438,10 +470,15 @@ class GestureTriggerService : Service(), SensorEventListener {
         }
         val accel = accelSensor()
         if (accel != null) {
-            sm.registerListener(this, accel, STAGE1_PERIOD_US, STAGE1_BATCH_US)
-            registeredAccel = accel
+            // Screen-off: avoid long hardware FIFO batches — MediaTek/ColorOS may not
+            // flush them until the batch is full, so shakes feel "dead" after lock.
+            val batchUs = if (screenInteractive) STAGE1_BATCH_US else 0
+            val ok = sm.registerListener(this, accel, STAGE1_PERIOD_US, batchUs)
+            registeredAccel = if (ok) accel else null
+            Log.i(TAG, "stage1 accel register ok=$ok wakeUp=${accel.isWakeUpSensor} batchUs=$batchUs")
         }
         stage = 1
+        lastAccelEventAtMs = SystemClock.elapsedRealtime()
         acquireStandbyWakeLock()
         scheduleSigMotionIfIdle()
         publishState(GestureServiceMode.WATCH_LOW_POWER)
@@ -521,7 +558,10 @@ class GestureTriggerService : Service(), SensorEventListener {
     private fun acquireStandbyWakeLock() {
         try {
             val wl = wakeLock ?: return
-            if (!wl.isHeld) wl.acquire()
+            // Refresh with a timeout so ColorOS cannot treat an indefinite lock as abusive,
+            // but long enough to cover screen-off listening between watchdog kicks.
+            if (wl.isHeld) wl.release()
+            wl.acquire(10 * 60_000L)
         } catch (_: Exception) {
         }
     }
@@ -558,6 +598,7 @@ class GestureTriggerService : Service(), SensorEventListener {
                 engine.onGyro(nowMs, event.values[0], event.values[1], event.values[2])
             }
             Sensor.TYPE_ACCELEROMETER -> {
+                lastAccelEventAtMs = nowMs
                 val detected = engine.onAccel(nowMs, event.values[0], event.values[1], event.values[2])
                 val sample = engine.lastSample
                 if (sample != null) {

@@ -168,16 +168,59 @@ class GestureActionExecutor(private val ctx: Context) {
             vibrateError()
             return GestureActionResult(false, "No flash camera")
         }
-        return try {
-            val next = !isTorchOn
-            cameraManager.setTorchMode(camId, next)
+        val next = !isTorchOn
+        // ColorOS may reject CameraManager torch while keyguard is showing; retry + root fallback.
+        val err = setTorchWithRetry(camId, next)
+        if (err == null) {
             isTorchOn = next
             vibrateSuccess()
-            GestureActionResult(true, if (next) "Torch ON" else "Torch OFF", isRecording)
-        } catch (e: Exception) {
-            vibrateError()
-            GestureActionResult(false, "Torch error: ${e.message ?: e.javaClass.simpleName}", isRecording)
+            return GestureActionResult(true, if (next) "Torch ON" else "Torch OFF", isRecording)
         }
+        if (setTorchViaRoot(next)) {
+            isTorchOn = next
+            vibrateSuccess()
+            return GestureActionResult(true, if (next) "Torch ON (root)" else "Torch OFF (root)", isRecording)
+        }
+        vibrateError()
+        return GestureActionResult(false, "Torch error: $err", isRecording)
+    }
+
+    private fun setTorchWithRetry(camId: String, enabled: Boolean): String? {
+        var last: String? = null
+        repeat(3) { attempt ->
+            try {
+                cameraManager.setTorchMode(camId, enabled)
+                return null
+            } catch (e: Exception) {
+                last = e.message ?: e.javaClass.simpleName
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(80L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
+        }
+        return last
+    }
+
+    /** Best-effort: some OEMs expose LED sysfs when CameraManager is blocked on the lock screen. */
+    private fun setTorchViaRoot(enabled: Boolean): Boolean {
+        val onOff = if (enabled) "1" else "0"
+        val paths = listOf(
+            "/sys/class/leds/led:torch_0/brightness",
+            "/sys/class/leds/torch-light0/brightness",
+            "/sys/class/leds/flashlight/brightness",
+            "/sys/class/leds/torch_flash/brightness",
+        )
+        for (path in paths) {
+            val readback = RootHelper.shell.exec("echo '$onOff' > '$path' 2>/dev/null; cat '$path' 2>/dev/null")
+                ?.trim()
+            if (readback == onOff || (enabled && readback != null && readback != "0" && readback.toIntOrNull() != null && readback.toInt() > 0)) {
+                return true
+            }
+        }
+        return false
     }
 
     fun toggleRecording(onBeforeRecordingStart: () -> Unit): GestureActionResult {

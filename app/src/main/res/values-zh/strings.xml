@@ -127,6 +127,11 @@
     <string name="bg_fix">关闭优化</string>
     <string name="app_details">打开应用设置</string>
     <string name="bg_hint">OPPO、小米、华为、vivo、三星等手机还需要允许“自启动”，并把耗电管理设为“不限制”。</string>
+    <string name="bg_coloros_hint">ColorOS 请同时允许「自启动」「关联启动」，并把耗电管理设为「不限制」。否则充电旁路重启后不会自动恢复，息屏手势也可能失效。</string>
+    <string name="bg_open_autostart">打开自启动设置</string>
+    <string name="bg_open_app_details">打开应用详情</string>
+    <string name="charge_boot_persist_hint">已 Root 时会写入 KernelSU/Magisk 开机脚本，重启后在应用启动前就重新施加旁路。</string>
+    <string name="gesture_lock_hint">若锁屏后手电筒偶尔失灵，请保持手势通知常驻，并在系统设置中允许后台运行。</string>
     <string name="about">关于</string>
     <string name="version">版本 %1$s</string>
 

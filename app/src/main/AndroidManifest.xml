@@ -44,6 +44,8 @@
         android:localeConfig="@xml/locales_config"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <!-- Note: not directBootAware — charge/gesture prefs live in credential storage.
+             KernelSU service.d (ChargeBootPersist) re-applies bypass before unlock. -->
 
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
@@ -121,6 +123,7 @@
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>

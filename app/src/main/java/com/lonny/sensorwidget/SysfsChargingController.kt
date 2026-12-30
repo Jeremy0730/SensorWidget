@@ -64,6 +64,39 @@ class SysfsChargingController(
         return null
     }
 
+    /** Value that should be present on the node for [suspended] mode. */
+    fun valueFor(suspended: Boolean): String? {
+        val n = node ?: return null
+        return if (n.kind == SysfsNode.Kind.THROTTLE) {
+            if (suspended) "1" else "0"
+        } else if (suspended) {
+            n.polarity.pauseValue
+        } else {
+            n.polarity.chargeValue
+        }
+    }
+
+    /** True when the live sysfs value already matches the desired mode. */
+    fun matchesDesired(wantSuspended: Boolean): Boolean {
+        val n = node ?: return false
+        val expected = valueFor(wantSuspended) ?: return false
+        val now = read(n.path)?.trim() ?: return false
+        return now == expected
+    }
+
+    /**
+     * Write suspend/allow only when the node does not already match.
+     * Returns true when the node ends in the desired state (already matched or write ok).
+     */
+    fun ensure(wantSuspended: Boolean): Boolean {
+        if (node == null && probe() == null) return false
+        if (matchesDesired(wantSuspended)) {
+            suspended = wantSuspended
+            return true
+        }
+        return if (wantSuspended) applySuspend() else applyAllow()
+    }
+
     /** Suspend charging (or throttle if only a limit node was found). */
     fun applySuspend(): Boolean {
         val n = node ?: probe() ?: return false
@@ -73,7 +106,7 @@ class SysfsChargingController(
             node = n.copy(original = now ?: n.original)
             mutated = true
         }
-        val value = if (n.kind == SysfsNode.Kind.THROTTLE) "1" else n.polarity.pauseValue
+        val value = valueFor(true) ?: return false
         val ok = write(n.path, value)
         if (ok) suspended = true
         return ok
@@ -82,7 +115,7 @@ class SysfsChargingController(
     /** Resume normal charging. */
     fun applyAllow(): Boolean {
         val n = node ?: return false
-        val value = if (n.kind == SysfsNode.Kind.THROTTLE) "0" else n.polarity.chargeValue
+        val value = valueFor(false) ?: return false
         val ok = write(n.path, value)
         if (ok) suspended = false
         return ok
@@ -127,12 +160,27 @@ class SysfsChargingController(
     }
 
     /**
-     * If a previous process died while charging was suspended, restore the original value.
+     * If a previous process died while charging was suspended **and** smart charging is
+     * no longer enabled, restore the original value so the phone is not left unable to charge.
+     * When [ChargePrefs] is still enabled, do nothing — [ChargeService] owns the node.
      * Returns true when a restore was performed.
      */
     fun recoverIfNeeded(ctx: Context): Boolean {
         val p = sp(ctx)
         if (!p.getBoolean(KEY_ACTIVE, false)) return false
+        // Feature still on: leave the node alone; ChargeService will probe + ensure().
+        if (ChargePrefs.enabled(ctx)) {
+            // Reload node metadata so a subsequent ensure() can run without re-probe races.
+            val path = p.getString(KEY_PATH, null) ?: return false
+            val charge = p.getString(KEY_CHARGE, "1") ?: "1"
+            val pause = p.getString(KEY_PAUSE, "0") ?: "0"
+            val orig = p.getString(KEY_ORIG, null)?.ifBlank { null }
+            val kind = runCatching { SysfsNode.Kind.valueOf(p.getString(KEY_KIND, "ENABLE")!!) }.getOrDefault(SysfsNode.Kind.ENABLE)
+            node = SysfsNode(path, SysfsPolarity(charge, pause), orig, kind)
+            mutated = true
+            suspended = p.getBoolean(KEY_SUSPENDED, false)
+            return false
+        }
         val path = p.getString(KEY_PATH, null) ?: return false
         val charge = p.getString(KEY_CHARGE, "1") ?: "1"
         val pause = p.getString(KEY_PAUSE, "0") ?: "0"
@@ -162,8 +210,10 @@ class SysfsChargingController(
         private val SUSPEND = SysfsPolarity("0", "1") // 1 = suspended / slate on
 
         val DEFAULT_CANDIDATES = listOf(
-            // Oplus / OPPO / OnePlus
+            // Oplus / OPPO / OnePlus / ColorOS
             Candidate("/sys/class/oplus_chg/battery/mmi_charging_enable", ENABLE, SysfsNode.Kind.ENABLE),
+            Candidate("/sys/class/oplus_chg/battery/chg_enable", ENABLE, SysfsNode.Kind.ENABLE),
+            Candidate("/sys/class/oplus_chg/common/chg_enable", ENABLE, SysfsNode.Kind.ENABLE),
             Candidate("/sys/class/oplus_chg/common/cool_down", SUSPEND, SysfsNode.Kind.THROTTLE),
             Candidate("/sys/class/power_supply/battery/mmi_charging_enable", ENABLE, SysfsNode.Kind.ENABLE),
             // Generic / Qualcomm / Samsung
