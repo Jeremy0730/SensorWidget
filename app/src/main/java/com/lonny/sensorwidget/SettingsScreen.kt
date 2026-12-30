@@ -210,7 +210,10 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
-                val targets = remember(resumeTick) { OemBackground.autostartTargets(ctx) }
+                // OEM-only targets (no app-details duplicate — that button is always below).
+                val targets = remember(resumeTick) {
+                    OemBackground.autostartTargets(ctx).filterNot { OemBackground.isAppDetailsTarget(it) }
+                }
                 targets.take(2).forEach { t ->
                     OutlinedButton(
                         onClick = { OemBackground.open(ctx, t) },
@@ -221,7 +224,7 @@ fun SettingsScreen(padding: PaddingValues, resumeTick: Int, activity: Activity) 
             }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
+                ctx.startActivity(OemBackground.appDetailsIntent(ctx))
             }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.app_details)) }
         }
 

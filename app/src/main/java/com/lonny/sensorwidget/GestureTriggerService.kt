@@ -70,6 +70,7 @@ class GestureTriggerService : Service(), SensorEventListener {
         private const val STAGE1_BATCH_US = 200_000 // 200 ms hardware FIFO batch
         private const val STAGE2_PERIOD_US = 10_000 // 100 Hz
         private const val BURST_DURATION_MS = 2200L
+        private const val WAKELOCK_RENEW_MS = 12 * 60_000L // renewed every 8s while listening
         private const val TYPE_OPLUS_CHOP = 33171085
         private const val TAG = "GestureTrigger"
 
@@ -193,10 +194,19 @@ class GestureTriggerService : Service(), SensorEventListener {
     /** If no accel sample arrives while screen-off, the OEM suspended the listener. */
     private val sensorWatchdogRunnable = object : Runnable {
         override fun run() {
-            if (!shouldListenNow() || engine.isPocketGated) {
+            if (!shouldListenNow()) {
+                releaseStandbyWakeLock()
                 mainHandler.postDelayed(this, 8_000L)
                 return
             }
+            if (engine.isPocketGated) {
+                // Pocket-paused: drop CPU lock but keep proximity / chop HW listening.
+                releaseStandbyWakeLock()
+                mainHandler.postDelayed(this, 8_000L)
+                return
+            }
+            // Renew the timed wakelock so screen-off shake still works after 10+ minutes.
+            acquireStandbyWakeLock()
             val now = SystemClock.elapsedRealtime()
             if (lastAccelEventAtMs != 0L && now - lastAccelEventAtMs > 12_000L && stage == 1) {
                 Log.w(TAG, "accel watchdog: no samples for ${now - lastAccelEventAtMs}ms — re-register")
@@ -558,10 +568,10 @@ class GestureTriggerService : Service(), SensorEventListener {
     private fun acquireStandbyWakeLock() {
         try {
             val wl = wakeLock ?: return
-            // Refresh with a timeout so ColorOS cannot treat an indefinite lock as abusive,
-            // but long enough to cover screen-off listening between watchdog kicks.
-            if (wl.isHeld) wl.release()
-            wl.acquire(10 * 60_000L)
+            // Timed lock renewed by the 8s watchdog while listening. Calling acquire(timeout)
+            // again while held resets the timeout (non-refcounted), so shake keeps working
+            // after 10+ minutes locked without holding an indefinite wakelock forever.
+            wl.acquire(WAKELOCK_RENEW_MS)
         } catch (_: Exception) {
         }
     }

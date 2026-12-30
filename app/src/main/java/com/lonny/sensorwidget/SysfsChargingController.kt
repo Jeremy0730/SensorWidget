@@ -25,7 +25,8 @@ object SuShell : RootShell {
 data class SysfsPolarity(val chargeValue: String, val pauseValue: String)
 
 /**
- * A probed charging-control node. [original] is the value read before the first mutation this session.
+ * A probed charging-control node. [original] is a known charging-enabled value
+ * (never a pause / bypass value), used when disabling the feature.
  */
 data class SysfsNode(
     val path: String,
@@ -57,7 +58,11 @@ class SysfsChargingController(
             if (trimmed.isEmpty() || trimmed.equals("null", true)) continue
             // Must look like a numeric / short control value we can write back.
             if (trimmed.length > 8) continue
-            node = SysfsNode(c.path, c.polarity, trimmed, c.kind)
+            val allow = allowValue(c.kind, c.polarity)
+            val pause = pauseValue(c.kind, c.polarity)
+            // Boot script may have left the node paused — never record that as "original".
+            val orig = if (trimmed == pause) allow else trimmed
+            node = SysfsNode(c.path, c.polarity, orig, c.kind)
             return node
         }
         node = null
@@ -67,13 +72,13 @@ class SysfsChargingController(
     /** Value that should be present on the node for [suspended] mode. */
     fun valueFor(suspended: Boolean): String? {
         val n = node ?: return null
-        return if (n.kind == SysfsNode.Kind.THROTTLE) {
-            if (suspended) "1" else "0"
-        } else if (suspended) {
-            n.polarity.pauseValue
-        } else {
-            n.polarity.chargeValue
-        }
+        return if (suspended) pauseValue(n.kind, n.polarity) else allowValue(n.kind, n.polarity)
+    }
+
+    /** Known charging-enabled value for the current node (never a pause / bypass encoding). */
+    fun allowChargingValue(): String? {
+        val n = node ?: return null
+        return allowValue(n.kind, n.polarity)
     }
 
     /** True when the live sysfs value already matches the desired mode. */
@@ -101,9 +106,9 @@ class SysfsChargingController(
     fun applySuspend(): Boolean {
         val n = node ?: probe() ?: return false
         if (!mutated) {
-            // Re-read just before first write so crash recovery has the true original.
+            // Re-read just before first write so crash recovery has a true charging-enabled original.
             val now = read(n.path)?.trim()
-            node = n.copy(original = now ?: n.original)
+            node = n.copy(original = sanitizeOriginal(now, n))
             mutated = true
         }
         val value = valueFor(true) ?: return false
@@ -121,13 +126,18 @@ class SysfsChargingController(
         return ok
     }
 
-    /** Write the original value back (or [chargeValue] if unknown). Clears mutation state. */
+    /**
+     * Restore charging-enabled state. Never writes a pause / bypass value, even if a previous
+     * session wrongly persisted one as [SysfsNode.original] (e.g. after a boot-script pause).
+     */
     fun restoreOriginal(): Boolean {
         val n = node ?: return true
-        val value = n.original ?: n.polarity.chargeValue
+        val value = sanitizeOriginal(n.original, n)
         val ok = write(n.path, value)
         suspended = false
         mutated = false
+        // Keep original sanitized so subsequent saveRecovery cannot re-poison prefs.
+        node = n.copy(original = value)
         return ok
     }
 
@@ -144,12 +154,14 @@ class SysfsChargingController(
         val n = node ?: run {
             sp(ctx).edit().clear().commit(); return
         }
+        val orig = sanitizeOriginal(n.original, n)
+        if (orig != n.original) node = n.copy(original = orig)
         sp(ctx).edit()
             .putBoolean(KEY_ACTIVE, mutated || suspended)
             .putString(KEY_PATH, n.path)
             .putString(KEY_CHARGE, n.polarity.chargeValue)
             .putString(KEY_PAUSE, n.polarity.pauseValue)
-            .putString(KEY_ORIG, n.original ?: "")
+            .putString(KEY_ORIG, orig)
             .putString(KEY_KIND, n.kind.name)
             .putBoolean(KEY_SUSPENDED, suspended)
             .commit()
@@ -161,7 +173,7 @@ class SysfsChargingController(
 
     /**
      * If a previous process died while charging was suspended **and** smart charging is
-     * no longer enabled, restore the original value so the phone is not left unable to charge.
+     * no longer enabled, restore a known charging-enabled value so the phone can charge.
      * When [ChargePrefs] is still enabled, do nothing — [ChargeService] owns the node.
      * Returns true when a restore was performed.
      */
@@ -171,27 +183,26 @@ class SysfsChargingController(
         // Feature still on: leave the node alone; ChargeService will probe + ensure().
         if (ChargePrefs.enabled(ctx)) {
             // Reload node metadata so a subsequent ensure() can run without re-probe races.
-            val path = p.getString(KEY_PATH, null) ?: return false
-            val charge = p.getString(KEY_CHARGE, "1") ?: "1"
-            val pause = p.getString(KEY_PAUSE, "0") ?: "0"
-            val orig = p.getString(KEY_ORIG, null)?.ifBlank { null }
-            val kind = runCatching { SysfsNode.Kind.valueOf(p.getString(KEY_KIND, "ENABLE")!!) }.getOrDefault(SysfsNode.Kind.ENABLE)
-            node = SysfsNode(path, SysfsPolarity(charge, pause), orig, kind)
-            mutated = true
-            suspended = p.getBoolean(KEY_SUSPENDED, false)
+            loadFromPrefs(p)
             return false
         }
-        val path = p.getString(KEY_PATH, null) ?: return false
-        val charge = p.getString(KEY_CHARGE, "1") ?: "1"
-        val pause = p.getString(KEY_PAUSE, "0") ?: "0"
-        val orig = p.getString(KEY_ORIG, null)?.ifBlank { null }
-        val kind = runCatching { SysfsNode.Kind.valueOf(p.getString(KEY_KIND, "ENABLE")!!) }.getOrDefault(SysfsNode.Kind.ENABLE)
-        node = SysfsNode(path, SysfsPolarity(charge, pause), orig, kind)
-        mutated = true
-        suspended = p.getBoolean(KEY_SUSPENDED, false)
+        loadFromPrefs(p)
         val ok = restoreOriginal()
         clearRecovery(ctx)
         return ok
+    }
+
+    private fun loadFromPrefs(p: android.content.SharedPreferences) {
+        val path = p.getString(KEY_PATH, null) ?: return
+        val charge = p.getString(KEY_CHARGE, "1") ?: "1"
+        val pause = p.getString(KEY_PAUSE, "0") ?: "0"
+        val kind = runCatching { SysfsNode.Kind.valueOf(p.getString(KEY_KIND, "ENABLE")!!) }.getOrDefault(SysfsNode.Kind.ENABLE)
+        val polarity = SysfsPolarity(charge, pause)
+        val rawOrig = p.getString(KEY_ORIG, null)?.ifBlank { null }
+        val tmp = SysfsNode(path, polarity, rawOrig, kind)
+        node = tmp.copy(original = sanitizeOriginal(rawOrig, tmp))
+        mutated = true
+        suspended = p.getBoolean(KEY_SUSPENDED, false)
     }
 
     private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -208,6 +219,22 @@ class SysfsChargingController(
 
         private val ENABLE = SysfsPolarity("1", "0")
         private val SUSPEND = SysfsPolarity("0", "1") // 1 = suspended / slate on
+
+        fun allowValue(kind: SysfsNode.Kind, polarity: SysfsPolarity): String =
+            if (kind == SysfsNode.Kind.THROTTLE) "0" else polarity.chargeValue
+
+        fun pauseValue(kind: SysfsNode.Kind, polarity: SysfsPolarity): String =
+            if (kind == SysfsNode.Kind.THROTTLE) "1" else polarity.pauseValue
+
+        /**
+         * Drop pause / bypass encodings so restore / prefs never leave the phone unable to charge.
+         */
+        fun sanitizeOriginal(raw: String?, node: SysfsNode): String {
+            val allow = allowValue(node.kind, node.polarity)
+            val pause = pauseValue(node.kind, node.polarity)
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return allow
+            return if (trimmed == pause) allow else trimmed
+        }
 
         val DEFAULT_CANDIDATES = listOf(
             // Oplus / OPPO / OnePlus / ColorOS

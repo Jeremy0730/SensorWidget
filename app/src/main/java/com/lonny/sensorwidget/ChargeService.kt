@@ -25,11 +25,13 @@ import android.provider.Settings
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -141,7 +143,7 @@ class ChargeService : Service(), SensorEventListener {
                             else {
                                 ctrl.restoreOriginal()
                                 ctrl.clearRecovery(this@ChargeService)
-                                ChargeBootPersist.clear()
+                                withContext(NonCancellable) { ChargeBootPersist.clear() }
                             }
                         }
                         log("restore (unplug)")
@@ -223,7 +225,8 @@ class ChargeService : Service(), SensorEventListener {
         handler.removeCallbacks(tick)
         sm.unregisterListener(this)
         restoreCharging("stop")
-        scope.launch { ChargeBootPersist.clear() }
+        // NonCancellable: must remove service.d even if the service scope is tearing down.
+        scope.launch { withContext(NonCancellable) { ChargeBootPersist.clear() } }
         policy.reset()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         state.value = ChargeState(rooted = rooted)
@@ -244,7 +247,7 @@ class ChargeService : Service(), SensorEventListener {
         )
         if (!policy.config.enabled) {
             restoreCharging("disabled")
-            scope.launch { ChargeBootPersist.clear() }
+            scope.launch { withContext(NonCancellable) { ChargeBootPersist.clear() } }
             policy.reset()
         }
         publish()
@@ -304,13 +307,13 @@ class ChargeService : Service(), SensorEventListener {
             ctrl.saveRecovery(this)
             scope.launch {
                 when {
-                    !policy.config.enabled -> ChargeBootPersist.clear()
+                    !policy.config.enabled -> withContext(NonCancellable) { ChargeBootPersist.clear() }
                     // Persist suspend across reboot so KernelSU service.d can re-apply before the app starts.
                     wantSuspend -> ChargeBootPersist.sync(ctrl, suspended = true)
                     // Unplugged / floor while manual/USB bypass stays on: keep the last suspend payload.
                     policy.config.manualBypassEnabled || policy.config.usbDebugBypassEnabled -> Unit
                     // Thermal/night-only: do not leave a stale boot-time suspend.
-                    else -> ChargeBootPersist.clear()
+                    else -> withContext(NonCancellable) { ChargeBootPersist.clear() }
                 }
             }
             lastMode = d.mode

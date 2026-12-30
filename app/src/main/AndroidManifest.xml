@@ -31,11 +31,17 @@
 
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
-    <!-- Package visibility (Android 11+): without this TextToSpeech cannot see any installed engine. -->
+    <!-- Package visibility (Android 11+): TTS engines + ColorOS auto-start / battery screens. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- OemBackground: resolveActivity for 自启动 / 关联启动 / 耗电管理 -->
+        <package android:name="com.oplus.safecenter" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.oppo.safe" />
+        <package android:name="com.oplus.battery" />
+        <package android:name="com.coloros.oppoguardelf" />
     </queries>
 
     <application
