@@ -32,9 +32,9 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.DirectionsBike
-import androidx.compose.material.icons.rounded.DirectionsRun
-import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.automirrored.rounded.DirectionsBike
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
+import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.Hiking
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -75,9 +75,9 @@ import java.text.DateFormat
 import java.util.Date
 
 fun SportType.icon(): ImageVector = when (this) {
-    SportType.RUN -> Icons.Rounded.DirectionsRun
-    SportType.WALK -> Icons.Rounded.DirectionsWalk
-    SportType.CYCLE -> Icons.Rounded.DirectionsBike
+    SportType.RUN -> Icons.AutoMirrored.Rounded.DirectionsRun
+    SportType.WALK -> Icons.AutoMirrored.Rounded.DirectionsWalk
+    SportType.CYCLE -> Icons.AutoMirrored.Rounded.DirectionsBike
     SportType.HIKE -> Icons.Rounded.Hiking
 }
 
@@ -124,6 +124,7 @@ class TrackerActivity : LocalizedActivity() {
         requestPermissions(p.toTypedArray(), 1)
     }
 
+    @Suppress("DEPRECATION")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         permTick.intValue++

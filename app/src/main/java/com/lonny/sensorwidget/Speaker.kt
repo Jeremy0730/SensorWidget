@@ -53,7 +53,7 @@ object Speaker {
         val useCtx = if (wanted.language == "zh" && t.isLanguageAvailable(Locale.SIMPLIFIED_CHINESE) >= TextToSpeech.LANG_AVAILABLE) {
             t.language = Locale.SIMPLIFIED_CHINESE; lctx
         } else {
-            t.language = if (t.isLanguageAvailable(Locale("en", "AU")) >= TextToSpeech.LANG_AVAILABLE) Locale("en", "AU") else Locale.US
+            t.language = if (t.isLanguageAvailable(Locale.forLanguageTag("en-AU")) >= TextToSpeech.LANG_AVAILABLE) Locale.forLanguageTag("en-AU") else Locale.US
             if (wanted.language == "en") lctx else english(app)
         }
         val am = app.getSystemService(AudioManager::class.java)

@@ -16,7 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.DirectionsWalk
+import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.WbSunny
@@ -111,14 +111,14 @@ fun DashboardScreen(padding: PaddingValues, resumeTick: Int, requestSteps: () ->
         Spacer(Modifier.height(12.dp))
         if (stepsPermitted(ctx)) {
             StatTile(
-                Icons.Rounded.DirectionsWalk, stringResource(R.string.m_steps),
+                Icons.AutoMirrored.Rounded.DirectionsWalk, stringResource(R.string.m_steps),
                 if (env.steps.isNaN()) "--" else "%.0f".format(env.steps), Modifier.fillMaxWidth(),
                 accent = MaterialTheme.colorScheme.secondary, footer = stringResource(R.string.steps_today),
             )
         } else {
             AppCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBadge(Icons.Rounded.DirectionsWalk, MaterialTheme.colorScheme.secondary)
+                    IconBadge(Icons.AutoMirrored.Rounded.DirectionsWalk, MaterialTheme.colorScheme.secondary)
                     Spacer(Modifier.width(12.dp))
                     Text(stringResource(R.string.steps_permission), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     FilledTonalButton(onClick = requestSteps) { Text(stringResource(R.string.grant)) }

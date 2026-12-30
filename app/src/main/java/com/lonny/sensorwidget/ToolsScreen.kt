@@ -17,7 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.DirectionsRun
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Timer
@@ -49,7 +49,7 @@ fun ToolsScreen(padding: PaddingValues) {
     val gesture by GestureTriggerService.state.collectAsState()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
-        ToolCard(Icons.Rounded.DirectionsRun, Color(0xFF34C759), stringResource(R.string.tool_tracker), stringResource(R.string.tool_tracker_desc),
+        ToolCard(Icons.AutoMirrored.Rounded.DirectionsRun, Color(0xFF34C759), stringResource(R.string.tool_tracker), stringResource(R.string.tool_tracker_desc),
             track?.let { "${stringResource(R.string.recording)} · ${SportFormat.km(it.distanceM)} km · ${SportFormat.duration(it.movingMs)}" }) {
             ctx.startActivity(Intent(ctx, TrackerActivity::class.java))
         }

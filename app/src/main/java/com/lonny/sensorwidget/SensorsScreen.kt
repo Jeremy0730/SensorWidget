@@ -24,7 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DirectionsRun
+import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Sensors
@@ -56,7 +56,7 @@ enum class SensorCategory(val labelRes: Int, val icon: ImageVector, val color: C
     ORIENTATION(R.string.cat_orientation, Icons.Rounded.Explore, Color(0xFFEF5350)),
     LIGHT(R.string.cat_light, Icons.Rounded.LightMode, Color(0xFFFFB300)),
     ENVIRONMENT(R.string.cat_environment, Icons.Rounded.Thermostat, Color(0xFF26A69A)),
-    ACTIVITY(R.string.cat_activity, Icons.Rounded.DirectionsRun, Color(0xFF66BB6A)),
+    ACTIVITY(R.string.cat_activity, Icons.AutoMirrored.Rounded.DirectionsRun, Color(0xFF66BB6A)),
     GESTURE(R.string.cat_gesture, Icons.Rounded.TouchApp, Color(0xFFAB47BC)),
     OTHER(R.string.cat_other, Icons.Rounded.Sensors, Color(0xFF90A4AE)),
 }

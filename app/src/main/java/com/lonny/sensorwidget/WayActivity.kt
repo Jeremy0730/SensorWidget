@@ -69,7 +69,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.SatelliteAlt
 import androidx.compose.material.icons.rounded.Stairs
-import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -163,6 +163,7 @@ class WayActivity : LocalizedActivity() {
         requestPermissions(p.toTypedArray(), 1)
     }
 
+    @Suppress("DEPRECATION")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         permTick.intValue++
@@ -263,7 +264,7 @@ private fun WayRecording(s: WayState) {
         Button({ WayService.send(ctx, WayService.ACTION_RETURN) { putExtra("kind", ReturnKind.BACKTRACK.name) } },
             Modifier.weight(1f).height(64.dp), enabled = s.trail.size > 1, shape = RoundedCornerShape(20.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = Color.White)) {
-            Icon(Icons.Rounded.Undo, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.way_backtrack))
+            Icon(Icons.AutoMirrored.Rounded.Undo, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.way_backtrack))
         }
         Button({ WayService.send(ctx, WayService.ACTION_RETURN) { putExtra("kind", ReturnKind.SHORTEST.name) } },
             Modifier.weight(1f).height(64.dp), enabled = s.trail.size > 1, shape = RoundedCornerShape(20.dp)) {
