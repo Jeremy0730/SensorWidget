@@ -18,6 +18,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.TriggerEvent
 import android.hardware.TriggerEventListener
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -157,6 +158,7 @@ class GestureTriggerService : Service(), SensorEventListener {
 
     private lateinit var sm: SensorManager
     private lateinit var pm: PowerManager
+    private lateinit var dm: DisplayManager
     private lateinit var executor: GestureActionExecutor
     private val mainHandler = Handler(Looper.getMainLooper())
     private val engine = GestureDetectorEngine()
@@ -194,6 +196,9 @@ class GestureTriggerService : Service(), SensorEventListener {
     /** If no accel sample arrives while screen-off, the OEM suspended the listener. */
     private val sensorWatchdogRunnable = object : Runnable {
         override fun run() {
+            // ColorOS may skip SCREEN_ON/OFF broadcasts while the app is backgrounded
+            // ("oplus skip sp"); re-read PowerManager so screen-off-only arming recovers.
+            refreshScreenInteractive("watchdog")
             if (!shouldListenNow()) {
                 releaseStandbyWakeLock()
                 mainHandler.postDelayed(this, 8_000L)
@@ -213,6 +218,18 @@ class GestureTriggerService : Service(), SensorEventListener {
                 enterStage1Watch()
             }
             mainHandler.postDelayed(this, 8_000L)
+        }
+    }
+
+    /**
+     * Faster path than the 8s watchdog when ColorOS drops SCREEN_ON/OFF broadcasts.
+     * Display callbacks still arrive; we re-check [PowerManager.isInteractive].
+     */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            mainHandler.post { refreshScreenInteractive("display") }
         }
     }
 
@@ -239,20 +256,30 @@ class GestureTriggerService : Service(), SensorEventListener {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_ON -> {
-                    screenInteractive = true
-                    mainHandler.removeCallbacks(screenOffResyncRunnable)
-                    syncSensorMode()
-                }
-                Intent.ACTION_SCREEN_OFF -> {
-                    screenInteractive = false
-                    syncSensorMode()
-                    // ColorOS may tear down listeners right as the screen turns off.
-                    mainHandler.removeCallbacks(screenOffResyncRunnable)
-                    mainHandler.postDelayed(screenOffResyncRunnable, 400L)
-                    mainHandler.postDelayed(screenOffResyncRunnable, 2_000L)
-                }
+                Intent.ACTION_SCREEN_ON -> applyScreenInteractive(true, "broadcast")
+                Intent.ACTION_SCREEN_OFF -> applyScreenInteractive(false, "broadcast")
             }
+        }
+    }
+
+    /** Re-read [PowerManager.isInteractive] and arm/disarm if the cache drifted. */
+    private fun refreshScreenInteractive(reason: String) {
+        applyScreenInteractive(pm.isInteractive, reason)
+    }
+
+    private fun applyScreenInteractive(interactive: Boolean, reason: String) {
+        if (interactive == screenInteractive) return
+        Log.i(TAG, "screen interactive $screenInteractive -> $interactive ($reason)")
+        screenInteractive = interactive
+        if (interactive) {
+            mainHandler.removeCallbacks(screenOffResyncRunnable)
+            syncSensorMode()
+        } else {
+            syncSensorMode()
+            // ColorOS may tear down listeners right as the screen turns off.
+            mainHandler.removeCallbacks(screenOffResyncRunnable)
+            mainHandler.postDelayed(screenOffResyncRunnable, 400L)
+            mainHandler.postDelayed(screenOffResyncRunnable, 2_000L)
         }
     }
 
@@ -263,6 +290,7 @@ class GestureTriggerService : Service(), SensorEventListener {
         instance = this
         sm = getSystemService(SensorManager::class.java)
         pm = getSystemService(PowerManager::class.java)
+        dm = getSystemService(DisplayManager::class.java)
         executor = GestureActionExecutor(this)
         screenInteractive = pm.isInteractive
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SensorWidget:GestureBurst").apply {
@@ -285,6 +313,7 @@ class GestureTriggerService : Service(), SensorEventListener {
             addAction(Intent.ACTION_SCREEN_OFF)
         }
         registerReceiver(screenReceiver, filter)
+        dm.registerDisplayListener(displayListener, mainHandler)
         mainHandler.post(sensorWatchdogRunnable)
 
         reloadSettings()
@@ -312,6 +341,10 @@ class GestureTriggerService : Service(), SensorEventListener {
         mainHandler.removeCallbacksAndMessages(null)
         try {
             unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            dm.unregisterDisplayListener(displayListener)
         } catch (_: Exception) {
         }
         unregisterAllSensors()
